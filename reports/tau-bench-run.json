@@ -1,0 +1,31 @@
+{
+ "scanned": [
+  "/home/liuzewen/eval-audit-corpus/tau-bench/tau_bench/run.py"
+ ],
+ "findings": [
+  {
+   "rule": "ERROR_FOLDED_INTO_SCORE",
+   "path": "/home/liuzewen/eval-audit-corpus/tau-bench/tau_bench/run.py",
+   "line": 186,
+   "message": "算分表达式只读数值分，分子来源里没有任何错误标记过滤；记录中明明存在 error 字段，API 失败/超时会被静默计成「模型答错」。",
+   "evidence": [
+    "aggregation: sum(rewards) / len(rewards) (line 186)",
+    "error_field_recorded_at_line(s): 93",
+    "score_source_names: rewards",
+    "upstream_guard: none found"
+   ]
+  },
+  {
+   "rule": "DENOMINATOR_DRIFT",
+   "path": "/home/liuzewen/eval-audit-corpus/tau-bench/tau_bench/run.py",
+   "line": 195,
+   "message": "pass^k 的分母用全局最大 trial 数；某任务实际试验次数更少时（异常、断点续跑、任务被跳过）该任务被系统性压低，k 超过其次数时计 0。",
+   "evidence": [
+    "global_denominator_defined_at: 184",
+    "ratio_site: comb(c, k) / comb(num_trials, k) (line 198)",
+    "culprit_loop: 195",
+    "denominator_names: num_trials"
+   ]
+  }
+ ]
+}

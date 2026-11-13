@@ -1,0 +1,501 @@
+"""score-line-audit 检测规则（实现）。
+
+只打两类缺陷，两类都必须能给出 `path:line` 与一段可复现的合成算例：
+
+  A. ERROR_FOLDED_INTO_SCORE
+     结果记录里同时存在「错误标记」与「数值分」两个字段，但算分那一行只读数值分，
+     从不读错误标记 -> 错误（API 失败 / 超时 / traceback）被静默算成「模型做错了」。
+
+  B. DENOMINATOR_DRIFT
+     多层试验（每任务跑 k 次）的聚合用「全局最大 trial 数」当分母，而不是每个任务
+     自己的试验次数 -> 当某个任务的行数少于全局 max（异常、续跑、跳过）时，
+     pass^k 会被系统性压低，且 k 超过该任务次数时直接当作 0 而不是「不可算」。
+
+  C. ERROR_TEXT_AS_OUTPUT
+     `except` 块里把一段「人话错误文案」当模型的 response_text 返回，而不是把错误单列到
+     一个字段 -> 下游把这段文案当作模型答错的输出，与真的答错不可区分。
+
+三条都是语法层可判的：都不依赖跑起来，只看聚合/错误处理代码怎么搬数据。
+
+设计要点（两条都是被自己的测试逼出来的）：
+  1) A 类**不能只看聚合那一行**。合规写法通常是「先过滤成新变量，再对过滤后的列表求平均」
+     ——过滤在上一行，聚合在这一行，只看这一行会把合规代码判成缺陷。所以必须顺着
+     分子变量往前一步，看它的定义处有没有引用错误标记。
+  2) B 类**必须按比值去重**。同一段 comb 比值会被外层 `for k` 和内层 `for c` 同时包含，
+     逐层上报会把一处缺陷报成两条。报的应当是比值所在的最内层循环。
+"""
+from __future__ import annotations
+
+import ast
+from dataclasses import dataclass, field
+from typing import Iterable, List, Optional, Set
+
+ERROR_TOKENS = ("error", "exception", "traceback", "failed_reason", "is_error", "timeout")
+SCORE_TOKENS = ("reward", "score", "acc", "accuracy", "metric", "result_value")
+
+
+@dataclass
+class Finding:
+    rule: str
+    path: str
+    line: int
+    message: str
+    evidence: List[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict:
+        return {
+            "rule": self.rule,
+            "path": self.path,
+            "line": self.line,
+            "message": self.message,
+            "evidence": self.evidence,
+        }
+
+
+# ------------------------------------------------------------------ AST 小工具
+
+def _names_in(node: ast.AST) -> Set[str]:
+    """收集子树里出现过的所有标识符（含属性名、下标键的字符串常量）。"""
+    out: Set[str] = set()
+    for n in ast.walk(node):
+        if isinstance(n, ast.Name):
+            out.add(n.id)
+        elif isinstance(n, ast.Attribute):
+            out.add(n.attr)
+        elif isinstance(n, ast.Constant) and isinstance(n.value, str):
+            out.add(n.value)
+    return out
+
+
+def _touches(names: Iterable[str], tokens: Iterable[str]) -> bool:
+    for name in names:
+        low = name.lower()
+        for t in tokens:
+            if t in low:
+                return True
+    return False
+
+
+def _fmt(node: ast.AST) -> str:
+    try:
+        return ast.unparse(node)
+    except Exception:  # pragma: no cover
+        return ast.dump(node)[:80]
+
+
+def _call_name(call: ast.Call) -> Optional[str]:
+    f = call.func
+    if isinstance(f, ast.Name):
+        return f.id
+    if isinstance(f, ast.Attribute):
+        return f.attr
+    return None
+
+
+def _parents(tree: ast.AST) -> dict:
+    """子节点 -> 父节点映射（用于「向上找最近的循环」）。"""
+    return {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+
+
+# --------------------------------------------------------------------- A 类
+
+def _error_dict_sites(tree: ast.AST) -> List[ast.Dict]:
+    """文件里把错误信息记进记录的地方（`{"error": ..., "traceback": ...}` 之类）。"""
+    out = []
+    for n in ast.walk(tree):
+        if not isinstance(n, ast.Dict):
+            continue
+        keys = [k.value for k in n.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)]
+        if any(k.lower() in ERROR_TOKENS or k.lower().startswith(ERROR_TOKENS) for k in keys):
+            out.append(n)
+    return out
+
+
+def _definitions_of(name: str, tree: ast.AST) -> List[ast.AST]:
+    """同文件内该名字的所有定义（赋值、for 目标、推导式、with、函数参数）。"""
+    defs: List[ast.AST] = []
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Assign):
+            for t in n.targets:
+                if isinstance(t, ast.Name) and t.id == name:
+                    defs.append(n.value)
+        elif isinstance(n, (ast.AnnAssign,)):
+            if isinstance(n.target, ast.Name) and n.target.id == name and n.value is not None:
+                defs.append(n.value)
+        elif isinstance(n, (ast.For, ast.AsyncFor)):
+            if isinstance(n.target, ast.Name) and n.target.id == name:
+                defs.append(n.iter)
+        elif isinstance(n, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            for gen in n.generators:
+                if isinstance(gen.target, ast.Name) and gen.target.id == name:
+                    defs.append(n)
+    return defs
+
+
+def _average_core(node: ast.AST) -> Optional[ast.AST]:
+    """`sum(x) / len(x)` 里的 `x`（或 `sum(x)/len(y)`，取分子实参）。"""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        left = node.left
+        if isinstance(left, ast.Call) and _call_name(left) in ("sum", "mean", "average", "fsum"):
+            if left.args:
+                return left.args[0]
+    return None
+
+
+def _identifiers(node: ast.AST) -> Set[str]:
+    """只取 Name/属性（不用字符串常量，避免把 dict 键误当变量）。"""
+    out: Set[str] = set()
+    for n in ast.walk(node):
+        if isinstance(n, ast.Name):
+            out.add(n.id)
+        elif isinstance(n, ast.Attribute):
+            out.add(n.attr)
+    return out
+
+
+def _atoms(node: ast.AST) -> Set[str]:
+    """Name/属性 + 字符串常量。守卫检测用这个：`r.info.get("error")` 的错误标记
+    恰恰是写在字符串键里的，只用 _identifiers 会漏掉合规写法（实测踩过）。"""
+    out = _identifiers(node)
+    for n in ast.walk(node):
+        if isinstance(n, ast.Constant) and isinstance(n.value, str):
+            out.add(n.value)
+    return out
+
+
+def _compares_to_none(node: ast.AST) -> bool:
+    """子树里有没有和 None 作比较（`v is not None` 这类「不可算就剔除」的守卫）。"""
+    for n in ast.walk(node):
+        if isinstance(n, ast.Compare):
+            for operand in [n.left] + list(n.comparators):
+                if isinstance(operand, ast.Constant) and operand.value is None:
+                    return True
+    return False
+
+
+def _is_exclusion_guard(node: ast.AST) -> bool:
+    """这个定义是不是「把不该进的条目剔掉」的守卫。
+    两种形态都算：按错误标记剔（error/traceback/is_error），按空值剔（None）。"""
+    return _touches(_atoms(node), ERROR_TOKENS) or _compares_to_none(node)
+
+
+def _has_error_guard(names: Set[str], tree: ast.AST, depth: int = 3):
+    """从这些名字往上追定义，看链上是否出现过错误标记。返回 (bool, line)。"""
+    frontier = set(names)
+    seen: Set[str] = set()
+    for _ in range(depth):
+        nxt: Set[str] = set()
+        for name in frontier:
+            if name in seen:
+                continue
+            seen.add(name)
+            for d in _definitions_of(name, tree):
+                if _is_exclusion_guard(d):
+                    return True, getattr(d, "lineno", 0)
+                nxt |= _identifiers(d)
+        frontier = nxt - seen
+        if not frontier:
+            break
+    return False, None
+
+
+def rule_a_error_folded(tree: ast.AST, path: str) -> List[Finding]:
+    findings: List[Finding] = []
+    error_sites = _error_dict_sites(tree)
+    if not error_sites:
+        return findings  # 库里根本没记录错误 -> 不适用本条
+    error_lines = sorted({getattr(e, "lineno", 0) for e in error_sites})
+
+    for node in ast.walk(tree):
+        core = _average_core(node)
+        if core is None:
+            continue
+
+        # ① 聚合行自己就看了错误 -> 合规
+        if _is_exclusion_guard(node):
+            continue
+
+        # ② 分子的来源变量：顺着定义往前一步
+        src_names = _identifiers(core) - {"results", "data", "rows"}
+        if not _touches(src_names, SCORE_TOKENS) and not _touches(_identifiers(core), SCORE_TOKENS):
+            continue  # 不是分数聚合
+
+        # ③ 顺着变量链往上追（最多 3 跳）看有没有过滤：常见合规写法是
+        #    ok = [r for r in results if r.info.get("error") is None]
+        #    rewards = [r.reward for r in ok]
+        #    avg = sum(rewards)/len(rewards)
+        #    只追一跳会漏掉，实测把合规代码判成缺陷。
+        guarded, guard_line = _has_error_guard(src_names, tree, depth=3)
+        if guarded:
+            continue
+
+        findings.append(
+            Finding(
+                rule="ERROR_FOLDED_INTO_SCORE",
+                path=path,
+                line=getattr(node, "lineno", 1),
+                message=(
+                    "算分表达式只读数值分，分子来源里没有任何错误标记过滤；"
+                    "记录中明明存在 error 字段，API 失败/超时会被静默计成「模型答错」。"
+                ),
+                evidence=[
+                    f"aggregation: {_fmt(node)} (line {getattr(node, 'lineno', 1)})",
+                    "error_field_recorded_at_line(s): " + ", ".join(str(x) for x in error_lines[:5]),
+                    "score_source_names: " + ", ".join(sorted(src_names)),
+                    "upstream_guard: none found"
+                    + (f" (checked {guard_line})" if guard_line else ""),
+                ],
+            )
+        )
+    return findings
+
+
+# --------------------------------------------------------------------- B 类
+
+def _global_denominator(tree: ast.AST) -> Optional[dict]:
+    """找 `num_trials = len(set([...]))` 这类全局试验数定义。"""
+    names: Set[str] = set()
+    lines: Set[int] = set()
+    for n in ast.walk(tree):
+        if not isinstance(n, ast.Assign):
+            continue
+        if len(n.targets) != 1 or not isinstance(n.targets[0], ast.Name):
+            continue
+        value = n.value
+        if not isinstance(value, ast.Call) or _call_name(value) != "len" or not value.args:
+            continue
+        inner = value.args[0]
+        if isinstance(inner, ast.Call) and _call_name(inner) == "set":
+            names.add(n.targets[0].id)
+            lines.add(getattr(n, "lineno", 0))
+    if not names:
+        return None
+    return {"names": names, "lines": lines}
+
+
+def _comb_ratios(node: ast.AST) -> List[ast.AST]:
+    """`comb(c, k) / comb(n, k)` 形态的比值。"""
+    out = []
+    for n in ast.walk(node):
+        if not isinstance(n, ast.BinOp) or not isinstance(n.op, ast.Div):
+            continue
+        left, right = n.left, n.right
+        if isinstance(left, ast.Call) and _call_name(left) == "comb" and \
+           isinstance(right, ast.Call) and _call_name(right) == "comb":
+            out.append(n)
+    return out
+
+
+def _ancestor_loops(node: ast.AST, parents: dict) -> List[ast.AST]:
+    out = []
+    cur = node
+    while cur in parents:
+        cur = parents[cur]
+        if isinstance(cur, (ast.For, ast.AsyncFor, ast.While)):
+            out.append(cur)
+    return out
+
+
+def _binds_global_denominator(loop: ast.AST, denom_names: Set[str]) -> bool:
+    """这层循环是不是把「全局分母」绑成了自己的范围（`for k in range(1, num_trials+1)`）。"""
+    for field_name in ("iter", "test"):
+        node = getattr(loop, field_name, None)
+        if node is not None and (_identifiers(node) & denom_names):
+            return True
+    return False
+
+
+def rule_b_denominator_drift(tree: ast.AST, path: str) -> List[Finding]:
+    findings: List[Finding] = []
+    denom_ctx = _global_denominator(tree)
+    if not denom_ctx:
+        return findings
+
+    parents = _parents(tree)
+    for ratio in _comb_ratios(tree):
+        denom_names = _identifiers(ratio.right)
+        if not (denom_names & denom_ctx["names"]):
+            continue
+        loops = _ancestor_loops(ratio, parents)
+        culprit = next((l for l in loops if _binds_global_denominator(l, denom_ctx["names"])), None)
+        if culprit is None:
+            culprit = loops[0] if loops else ratio
+        line = getattr(culprit, "lineno", 1)
+        findings.append(
+            Finding(
+                rule="DENOMINATOR_DRIFT",
+                path=path,
+                line=line,
+                message=(
+                    "pass^k 的分母用全局最大 trial 数；某任务实际试验次数更少时"
+                    "（异常、断点续跑、任务被跳过）该任务被系统性压低，k 超过其次数时计 0。"
+                ),
+                evidence=[
+                    "global_denominator_defined_at: "
+                    + ", ".join(str(x) for x in sorted(denom_ctx["lines"])),
+                    f"ratio_site: {_fmt(ratio)} (line {getattr(ratio, 'lineno', 1)})",
+                    f"culprit_loop: {getattr(culprit, 'lineno', 1)}",
+                    "denominator_names: " + ", ".join(sorted(denom_names & denom_ctx["names"])),
+                ],
+            )
+        )
+    return findings
+
+
+# --------------------------------------------------------------------- C 类
+
+_RESPONSE_FIELDS = ("response_text", "output", "prediction", "completion")
+# 刻意不含 "content" / "answer" / "text"：它们同时是「读到的文件内容」「标准答案」的常用名，
+# 含进去会把 SWE-bench 那种 `content = "[BINARY DATA FILE]"` 的文件读取判成评分缺陷
+# （真代码实测假阳性，已固化为 tests/test_rules.py 的 GREEN 断言）。
+
+# 只有当一个函数里出现「评分/解码」这类调用时，才认为它在做评测。
+_SCORING_TOKENS = ("score", "evaluate", "grade", "reward", "metric", "accuracy", "parse_answer", "extract_answer")
+
+
+def _assignment(node: ast.AST):
+    """把赋值节点归一成 (目标名列表, 值表达式)；不是赋值就返回 (None, None)。"""
+    if isinstance(node, ast.Assign):
+        names = []
+        for t in node.targets:
+            if isinstance(t, ast.Name):
+                names.append(t.id.lower())
+            elif isinstance(t, ast.Attribute):
+                names.append(t.attr.lower())
+            elif isinstance(t, ast.Subscript):
+                names.append(_fmt(t).lower())
+        return names, node.value
+    if isinstance(node, ast.AnnAssign) and node.value is not None:
+        names = []
+        if isinstance(node.target, ast.Name):
+            names.append(node.target.id.lower())
+        elif isinstance(node.target, ast.Attribute):
+            names.append(node.target.attr.lower())
+        return names, node.value
+    return None, None
+
+
+def _enclosing_function(node: ast.AST, parents: dict) -> Optional[ast.AST]:
+    cur = node
+    while cur in parents:
+        cur = parents[cur]
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return cur
+    return None
+
+
+def _looks_like_scoring(fn: Optional[ast.AST]) -> bool:
+    if fn is None:
+        return False
+    return _touches(_atoms(fn), _SCORING_TOKENS)
+
+
+def rule_c_error_text_as_output(tree: ast.AST, path: str) -> List[Finding]:
+    """C: except 分支把错误文案塞进「模型输出」字段，且该函数确实在评分/解码。"""
+    findings: List[Finding] = []
+    parents = _parents(tree)
+
+    handlers: List[ast.ExceptHandler] = [n for n in ast.walk(tree) if isinstance(n, ast.ExceptHandler)]
+    if not handlers:
+        return findings
+
+    for h in handlers:
+        # 这个 except 块有没有把「错误」本身留下来？（变量名或字符串键里带 error/exception…）
+        # 注意：必须排除 handler 自身的类型名——`except Exception as e:` 里的 Exception
+        # 是「捕获什么」，不是「留下什么」。不排除会把每个 except 块都判成已留痕（实测踩过）。
+        own_type_names = _atoms(h.type) if h.type is not None else set()
+        body_names = set()
+        for stmt in h.body:
+            body_names |= _atoms(stmt)
+        handler_keeps_error = _touches(body_names - own_type_names, ERROR_TOKENS)
+
+        # 形态一：except 里给「模型输出」变量赋了个空串/占位文案，下游照常打分。
+        # 这是弱信号（裸变量名），必须加场景约束：函数本身得在评分/解码。
+        scoring_ctx = _looks_like_scoring(_enclosing_function(h, parents))
+        if not handler_keeps_error and scoring_ctx:
+            for node in ast.walk(h):
+                targets, value = _assignment(node)
+                if targets is None:
+                    continue
+                for tname in targets:
+                    if tname not in _RESPONSE_FIELDS:
+                        continue
+                    if not isinstance(value, ast.Constant) or not isinstance(value.value, str):
+                        continue
+                    findings.append(
+                        Finding(
+                            rule="ERROR_TEXT_AS_OUTPUT",
+                            path=path,
+                            line=getattr(node, "lineno", 1),
+                            message=(
+                                "except 分支把错误吞成空输出/占位文案，下游照样解码并打分；"
+                                "这条记录与「模型真的答错」不可区分，基础设施故障被计成能力不足。"
+                            ),
+                            evidence=[
+                                f"handler: except {_fmt(h.type) if h.type else 'Exception'} (line {getattr(h, 'lineno', 1)})",
+                                f"assigns_placeholder_to_output: {tname} = {value.value!r} (line {getattr(node, 'lineno', 1)})",
+                                "handler_keeps_error_flag: False",
+                            ],
+                        )
+                    )
+
+        # 形态二：except 里 return 一个带「模型输出」字段的对象。
+        # 这是强信号（字段名是 response_text/output/prediction/completion），不需要 scoring gate：
+        # 只要把错误文案塞进这些字段，无论哪一层打分都会把它当模型输出。
+        for node in ast.walk(h):
+            if not isinstance(node, ast.Return) or node.value is None:
+                continue
+            call = node.value
+            if not isinstance(call, ast.Call):
+                continue
+            # 先看这个 return 有没有同时带上错误字段（带上了就合规）
+            carried_fields = set()
+            for kw in call.keywords:
+                if kw.arg:
+                    carried_fields.add(kw.arg.lower())
+            if any(t in f for f in carried_fields for t in ERROR_TOKENS):
+                continue
+
+            for kw in call.keywords:
+                if not kw.arg or kw.arg.lower() not in _RESPONSE_FIELDS:
+                    continue
+                val = kw.value
+                if not isinstance(val, ast.Constant) or not isinstance(val.value, str):
+                    continue
+                if not val.value.strip():
+                    continue
+                findings.append(
+                    Finding(
+                        rule="ERROR_TEXT_AS_OUTPUT",
+                        path=path,
+                        line=getattr(node, "lineno", 1),
+                        message=(
+                            "except 分支把一段错误文案当作模型输出返回；下游无法把这条记录与"
+                            "「模型真的答错」区分开，分数因此把基础设施故障计成能力不足。"
+                        ),
+                        evidence=[
+                            f"handler: except {_fmt(h.type) if h.type else 'Exception'} (line {getattr(h, 'lineno', 1)})",
+                            f"returns_error_text_as: {kw.arg} = {val.value!r} (line {getattr(node, 'lineno', 1)})",
+                            f"other_return_fields: {sorted(carried_fields - {kw.arg.lower()})}",
+                        ],
+                    )
+                )
+    return findings
+
+
+# --------------------------------------------------------------------- 入口
+
+def analyze_source(source: str, path: str = "<string>") -> List[Finding]:
+    tree = ast.parse(source, filename=path)
+    findings = (
+        rule_a_error_folded(tree, path)
+        + rule_b_denominator_drift(tree, path)
+        + rule_c_error_text_as_output(tree, path)
+    )
+    findings.sort(key=lambda f: (f.line, f.rule))
+    return findings
+
+
+def analyze_file(path: str) -> List[Finding]:
+    with open(path, encoding="utf-8", errors="ignore") as fh:
+        return analyze_source(fh.read(), path)
