@@ -88,8 +88,12 @@ PROVE-RED PASS
 - 简单「剔除故障任务」会**抬分**（同一场景 0.6214），因为坏任务被一起删掉 ——
   正确做法是连覆盖率一起报，不是拿它替换 headline。
 
-零 API 成本，`python3 experiments/tau_bench_offline.py --tau-bench <tau-bench 仓库>` 可重跑；
-`tests/test_offline_repro.py` 的 5 条断言守着这些数字（语料不在本机时整体 skip，不算通过）。
+零 API 成本，`python3 experiments/tau_bench_offline.py --tau-bench <tau-bench 仓库>` 可重跑。
+`tests/test_offline_repro.py` 有 6 条断言守着这些数字，数据来自仓库内的
+`tests/fixtures/trajectories.json`（26 KB，原始 4 份文件共 50 MB 压掉了轨迹文本）
+—— 所以 CI 上无网络也真跑：无语料的机器上是 **4 passed + 2 skipped**，
+两条 skip 其中一条是「fixture 与原始语料逐行比对」、一条是「复刻 == 上游函数」
+（后者需要上游源码），skip 都带理由，不当通过。
 
 ## 退出码（挂 CI 时按这个判）
 

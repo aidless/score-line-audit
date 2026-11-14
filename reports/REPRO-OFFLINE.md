@@ -137,3 +137,29 @@ S2/S3 唯一的价值是「拿到一份自己产的 results 文件」，而 S0 �
   新仓库的聚合逻辑没有审。
 - 「修正算法」是本文为对照写的（`experiments/tau_bench_offline.py` 的 `compute_corrected`），
   不是任何上游仓的代码。
+
+---
+
+## 六、这些数字怎么在 CI 上活着
+
+原始 4 份轨迹共 **50 MB**（每行还带完整的 `traj` 文本），vendored 进仓库不现实；
+而断言只需要 `(task_id, trial, reward, 是否带 error)` 四元组。
+`experiments/make_trajectories_fixture.py` 把它们压成 `tests/fixtures/trajectories.json`
+（**26 201 字节**，1980 行），并记下每个源文件的 sha256：
+
+| 文件 | 行数 | error 行 | sha256 前 12 位 |
+|---|---|---|---|
+| `sonnet-35-new-airline.json` | 400 | 0 | `fe62fcd514b8` |
+| `gpt-4o-airline.json` | 200 | 0 | `e9e6c0297660` |
+| `sonnet-35-new-retail.json` | 920 | 0 | `0df526398e9d` |
+| `gpt-4o-retail.json` | 460 | 0 | `df0170789483` |
+
+于是断言分两档：
+
+- **4 条全环境可跑**（CI 上真跑）：error 行为 0、注入会压分、简剔除会抬分、恰好一格超半格。
+  前三条的口径是「上游等价算法」= `repo_pass_hat_k_strict` + 全行平均，与真函数的等值由第 5 条守。
+- **2 条 skip 并说明理由**：`test_vendored_fixture_matches_corpus`（fixture 是否还等于原始语料）
+  与 `test_replica_matches_upstream_function_on_every_file`（要 exec 上游源码）——
+  两条都需要本机语料。实测 `HOME=/tmp/emptyhome` 下是 **4 passed + 2 skipped**。
+
+这样 CI 不会因为「没有语料所以全 skip」而变成假绿，也不会把 50 MB 数据塞进仓库。
