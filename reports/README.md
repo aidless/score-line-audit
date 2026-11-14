@@ -1,13 +1,19 @@
 # 样例报告：在一份真实 harness 上跑出来的四个发现
 
-语料：四个公开评测仓库的浅克隆（`git clone --depth 1`），共 1059 个 `.py`。
+语料：**六个目录**共 1059 个 `.py`——其中五个公开评测仓库的浅克隆（`git clone --depth 1`，
+`git rev-list --count HEAD` 均为 1）占 **1053** 个，另 6 个是本仓库自己的 scratch
+（`fixtures/` 5 个 + `tool/scan.py` 1 个）。第六个目录 `evalscope/` 是坏克隆
+（`No commits yet`，只有 `.git`），含 0 个 `.py`，不计入。
+
+公开克隆：`simple-evals` 20 / `tau-bench` 94 / `SWE-bench` 109 / `lm-evaluation-harness` 819 /
+`llm-bulls-and-cows-benchmark` 11 = 1053。
 
 | # | 规则 | 位置 | 一句话 |
 |---|---|---|---|
 | 1 | `ERROR_FOLDED_INTO_SCORE` | `tau-bench/tau_bench/run.py:186` | 记录里写了 `info={"error": ..., "traceback": ...}`（`:93`），但平均分只读 `reward` |
 | 2 | `DENOMINATOR_DRIFT` | `tau-bench/tau_bench/run.py:195` | `pass^k` 的分母是 `num_trials = len(set(r.trial))`（`:184`），所有任务共用 |
 | 3 | `ERROR_TEXT_AS_OUTPUT` | `simple-evals/sampler/chat_completion_sampler.py:83` | BadRequestError 时返回 `response_text="No response (bad request)."` |
-| 4 | `ERROR_TEXT_AS_OUTPUT` | `simple-evals/mgsm_eval.py:170` | `except Exception: response_text = ""`，随后照常 `parse_answer` + 打分 |
+| 4 | `ERROR_TEXT_AS_OUTPUT` | `simple-evals/mgsm_eval.py:170` | `except Exception: response_text = ""`；同一 `try` 里的 `actual_queried_prompt_messages`（`:168`）在异常路径上**未绑定**，`:177` 一读就 `UnboundLocalError`——这条路径的结局是整条 eval 崩，不是静默算低分 |
 
 ## 发现 1+2 的代码对照
 
@@ -30,8 +36,10 @@ for k in range(1, num_trials + 1):
     sum_task_pass_hat_k += comb(c, k) / comb(num_trials, k)
 ```
 
-`tau_bench/model_utils/api/datapoint.py:104` 甚至有 `is_error: bool` 字段——
-**通道存在，聚合不用。**
+`tau_bench/model_utils/api/datapoint.py:104` 有 `is_error: bool` 字段，但**那不属于这条主路径**：
+`EvaluationResult` 只在 `model_utils/api/` 内部流转，`run.py:3-17` 的 import 里没有它
+（`model_utils/__init__.py:12` 的再导出也没被 `run.py` 使用）。所以发现 1 的准确表述是
+「`run.py` 自己把 error 记进了 `info` 却不读」，**不是**「有现成通道不用」。
 
 ## 分母漂移的算术后果（可复跑）
 
@@ -61,3 +69,11 @@ for k in range(1, num_trials + 1):
   `is_error` 用于答案解析而非运行失败），因此本报告不声称它有问题。
 - 漏报风险：只认 `sum(x)/len(x)` 与 `comb(c,k)/comb(n,k)` 两种聚合形态；
   numpy/pandas 的 `mean()`/`groupby` 聚合目前**扫不到**（未实现，不是已排除）。
+- 守卫只在**单个函数作用域内**做数据流（AUDIT-2026-11-12 修法之一）。跨函数传分数的
+  写法会漏报；全语料实测「跨函数共用同名分数变量」当前 0 例，所以本次结论不受影响，
+  但换仓库会咬。
+- 「这是不是分数聚合」的判据放过 32/66 个 `sum/len` 聚合点（改之前 40/66），
+  漏掉的多是多标签投票与计数，不是分数；这条比例随语料变，不是常数。
+  66/32/40 三个数现在被 `tests/test_range_metrics.py` 钉死（改判据会红）；
+  同文件还记了两条**已知真漏**：`f1_list`/`bleu`/`rouge` 这类指标名不在 `SCORE_TOKENS`
+  里，以及三处证据全缺席的裸 `sum(vals)/len(vals)`。

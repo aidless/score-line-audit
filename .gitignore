@@ -1,3 +1,9 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+# 构建/安装产物（pip install . 会生成，任何时候都能重建）
+build/
+dist/
+*.egg-info/
+# CI 里自扫产出的临时报告
+scoreline.sarif

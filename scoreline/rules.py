@@ -1,6 +1,6 @@
 """score-line-audit 检测规则（实现）。
 
-只打两类缺陷，两类都必须能给出 `path:line` 与一段可复现的合成算例：
+只打三类缺陷，三类都必须能给出 `path:line` 与一段可复现的合成算例：
 
   A. ERROR_FOLDED_INTO_SCORE
      结果记录里同时存在「错误标记」与「数值分」两个字段，但算分那一行只读数值分，
@@ -17,12 +17,16 @@
 
 三条都是语法层可判的：都不依赖跑起来，只看聚合/错误处理代码怎么搬数据。
 
-设计要点（两条都是被自己的测试逼出来的）：
+设计要点（前两条是被自己的测试逼出来的，第三条是被 AUDIT-2026-11-12 逼出来的）：
   1) A 类**不能只看聚合那一行**。合规写法通常是「先过滤成新变量，再对过滤后的列表求平均」
      ——过滤在上一行，聚合在这一行，只看这一行会把合规代码判成缺陷。所以必须顺着
      分子变量往前一步，看它的定义处有没有引用错误标记。
   2) B 类**必须按比值去重**。同一段 comb 比值会被外层 `for k` 和内层 `for c` 同时包含，
      逐层上报会把一处缺陷报成两条。报的应当是比值所在的最内层循环。
+  3) A 类的守卫查找**必须绑定在同一个函数作用域内**（`_has_error_guard(src, scope, ...)`）。
+     曾经在整棵树里按变量名找定义：同一文件里只要有一个合规函数也叫 `rewards`，
+     另一个函数的裸聚合就会被它借来的守卫挡住（假阴性）。同名分数变量在真实仓库里
+     很常见，这不是理论风险。
 """
 from __future__ import annotations
 
@@ -32,6 +36,33 @@ from typing import Iterable, List, Optional, Set
 
 ERROR_TOKENS = ("error", "exception", "traceback", "failed_reason", "is_error", "timeout")
 SCORE_TOKENS = ("reward", "score", "acc", "accuracy", "metric", "result_value")
+
+# 规则清单与对外元数据：顺序即 SARIF 里 rules[] 的顺序（ruleIndex 就是它的下标）。
+# level 是我自己的判断，不是业界规定：A 类直接把基础设施故障算成模型答错、
+# 会改变已发布数字，取 error；B/C 类同样是错的但影响面更窄，取 warning。
+RULE_IDS = (
+    "ERROR_FOLDED_INTO_SCORE",
+    "DENOMINATOR_DRIFT",
+    "ERROR_TEXT_AS_OUTPUT",
+)
+
+RULE_META = {
+    "ERROR_FOLDED_INTO_SCORE": {
+        "name": "ErrorFoldedIntoScore",
+        "level": "error",
+        "shortDescription": "记录里有错误标记，但算分只读数值分，错误被算成答错",
+    },
+    "DENOMINATOR_DRIFT": {
+        "name": "DenominatorDrift",
+        "level": "warning",
+        "shortDescription": "用全局最大 trial 数当每任务分母，行数不全时 pass^k 被系统性压低",
+    },
+    "ERROR_TEXT_AS_OUTPUT": {
+        "name": "ErrorTextAsOutput",
+        "level": "warning",
+        "shortDescription": "except 里把错误文案当模型输出返回，与真的答错不可区分",
+    },
+}
 
 
 @dataclass
@@ -111,10 +142,14 @@ def _error_dict_sites(tree: ast.AST) -> List[ast.Dict]:
     return out
 
 
-def _definitions_of(name: str, tree: ast.AST) -> List[ast.AST]:
-    """同文件内该名字的所有定义（赋值、for 目标、推导式、with、函数参数）。"""
+def _definitions_of(name: str, scope: ast.AST) -> List[ast.AST]:
+    """**在给定作用域内**该名字的所有定义（赋值、for 目标、推导式、函数参数）。
+
+    `scope` 必须是「聚合所在的那个函数」（或模块顶层），不能整棵树——
+    否则 A 函数的合规写法会给 B 函数的裸聚合作保（AUDIT-2026-11-12 §2 D1）。
+    """
     defs: List[ast.AST] = []
-    for n in ast.walk(tree):
+    for n in ast.walk(scope):
         if isinstance(n, ast.Assign):
             for t in n.targets:
                 if isinstance(t, ast.Name) and t.id == name:
@@ -173,14 +208,66 @@ def _compares_to_none(node: ast.AST) -> bool:
     return False
 
 
-def _is_exclusion_guard(node: ast.AST) -> bool:
-    """这个定义是不是「把不该进的条目剔掉」的守卫。
-    两种形态都算：按错误标记剔（error/traceback/is_error），按空值剔（None）。"""
-    return _touches(_atoms(node), ERROR_TOKENS) or _compares_to_none(node)
+def _value_keys(node: ast.AST) -> Set[str]:
+    """表达式「在说哪个字段」的键：优先属性名，没有属性才退回变量名。
+
+    只比变量名会把 `r.temperature is not None` 与 `r.reward` 判成同一个东西——
+    两者共有的 `r` 只是循环变量，与被平均的量无关。
+    """
+    attrs = {n.attr for n in ast.walk(node) if isinstance(n, ast.Attribute)}
+    if attrs:
+        return attrs
+    return {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
 
 
-def _has_error_guard(names: Set[str], tree: ast.AST, depth: int = 3):
-    """从这些名字往上追定义，看链上是否出现过错误标记。返回 (bool, line)。"""
+def _none_compared_keys(node: ast.AST) -> Set[str]:
+    """`x is None` / `x is not None` 里那个 x 在说哪些字段。"""
+    out: Set[str] = set()
+    for n in ast.walk(node):
+        if not isinstance(n, ast.Compare):
+            continue
+        operands = [n.left] + list(n.comparators)
+        if not any(isinstance(o, ast.Constant) and o.value is None for o in operands):
+            continue
+        for o in operands:
+            if isinstance(o, ast.Constant) and o.value is None:
+                continue
+            out |= _value_keys(o)
+    return out
+
+
+# 记录里装错误信息的容器字段名。`if not r.info:` 是最常见的等价过滤写法之一，
+# 报出来就是假阳性（AUDIT-2026-11-12 §2 D2）。
+_ERROR_CONTAINER_FIELDS = ("info",)
+
+
+def _is_exclusion_guard(node: ast.AST, averaged_keys: Iterable[str] = (),
+                        lenient_none: bool = False) -> bool:
+    """这个条件是不是「把不该进的条目剔掉」的守卫。三种都算：
+
+      ① 按错误标记剔：error / exception / traceback / is_error / timeout / info 容器；
+      ② 对被平均的那个值做 None 检查（`r.reward is not None`）——排除不可算的值；
+      ③ 与 None 比较但对象**不是**被平均的值（`r.temperature is not None`）**不算**：
+         它剔的是缺 temperature 的记录，错误记录照样被折进平均，那是真缺陷。
+    """
+    atoms = _atoms(node)
+    if _touches(atoms, ERROR_TOKENS):
+        return True
+    if any(f in atoms for f in _ERROR_CONTAINER_FIELDS):
+        return True
+    if _compares_to_none(node):
+        if lenient_none:
+            return True  # 推导式的 if 子句：它筛的就是被收集的那批元素
+        return bool(_none_compared_keys(node) & set(averaged_keys))
+    return False
+
+
+_COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)
+
+
+def _has_error_guard(names: Set[str], scope: ast.AST, depth: int = 3,
+                     averaged_keys: Iterable[str] = ()):
+    """从这些名字往上追定义（**只在 scope 内**），看链上是否出现过错误标记。"""
     frontier = set(names)
     seen: Set[str] = set()
     for _ in range(depth):
@@ -189,8 +276,9 @@ def _has_error_guard(names: Set[str], tree: ast.AST, depth: int = 3):
             if name in seen:
                 continue
             seen.add(name)
-            for d in _definitions_of(name, tree):
-                if _is_exclusion_guard(d):
+            for d in _definitions_of(name, scope):
+                if _is_exclusion_guard(d, averaged_keys,
+                                       lenient_none=isinstance(d, _COMPREHENSIONS)):
                     return True, getattr(d, "lineno", 0)
                 nxt |= _identifiers(d)
         frontier = nxt - seen
@@ -199,33 +287,105 @@ def _has_error_guard(names: Set[str], tree: ast.AST, depth: int = 3):
     return False, None
 
 
+def _within(node: ast.AST, stmts: List[ast.stmt]) -> bool:
+    """node 是否出现在这些语句里（按对象身份，不按行号）。"""
+    return any(node is x for s in stmts for x in ast.walk(s))
+
+
+def _append_guarded(name: str, scope: ast.AST, averaged_keys: Iterable[str] = ()):
+    """变量用 `accumulate = []` + `append` 累积时，append 有没有被错误守卫条件性保护。
+
+    三种等价写法都要认（否则是真假阳性，AUDIT-2026-11-12 §2 D2）：
+        if <guard>: v.append(...)              # 保留分支
+        if <guard>: continue; v.append(...)     # 排除分支
+        if <guard>: pass else: v.append(...)    # 保留在 else
+    """
+    for loop in [n for n in ast.walk(scope) if isinstance(n, (ast.For, ast.AsyncFor, ast.While))]:
+        appends = [
+            n for n in ast.walk(loop)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "append"
+            and isinstance(n.func.value, ast.Name) and n.func.value.id == name
+        ]
+        if not appends:
+            continue
+        # 被 append 进去的那个值在说哪些字段——None 守卫要跟它比，不是跟循环变量比。
+        appended_keys: Set[str] = set(averaged_keys)
+        for a in appends:
+            for arg in a.args:
+                appended_keys |= _value_keys(arg)
+        for n in ast.walk(loop):
+            if not isinstance(n, ast.If) or not _is_exclusion_guard(n.test, appended_keys):
+                continue
+            # 形态 A：append 落在 if 的任一分支里 -> 条件性累积
+            if any(_within(a, n.body) or _within(a, n.orelse) for a in appends):
+                return True, getattr(n, "lineno", 0)
+            # 形态 B：`if <guard>: continue`，且 append 在它之后
+            if any(isinstance(s, ast.Continue) for s in n.body):
+                guard_line = getattr(n, "lineno", 0)
+                if any(getattr(a, "lineno", 0) > guard_line for a in appends):
+                    return True, guard_line
+    return False, None
+
+
+def _assignment_targets(node: ast.AST, parents: dict) -> Set[str]:
+    """如果 node 是某条赋值的右值，返回赋值目标名（小写）。"""
+    parent = parents.get(node)
+    if parent is None:
+        return set()
+    names, value = _assignment(parent)
+    if names and value is node:
+        return set(names)
+    return set()
+
+
+def _names_that_are_scores(node: ast.AST, core: ast.AST, src_names: Set[str], parents: dict) -> Set[str]:
+    """「这是分数聚合」的三处独立证据：分子名、所在函数名、结果赋给的名字。
+
+    只认分子名会漏掉 60% 的聚合点（AUDIT-2026-11-12 §2 D4）；但也不是「越宽越好」——
+    三处都不像分数就继续沉默，否则会把 `sum(lengths)/len(lengths)` 这类普通均值报成缺陷。
+    """
+    evidence = set(src_names) | _identifiers(core)
+    fn = _enclosing_function(node, parents)
+    if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        evidence.add(fn.name)
+    evidence |= _assignment_targets(node, parents)
+    return evidence
+
+
 def rule_a_error_folded(tree: ast.AST, path: str) -> List[Finding]:
     findings: List[Finding] = []
     error_sites = _error_dict_sites(tree)
     if not error_sites:
         return findings  # 库里根本没记录错误 -> 不适用本条
     error_lines = sorted({getattr(e, "lineno", 0) for e in error_sites})
+    parents = _parents(tree)
 
     for node in ast.walk(tree):
         core = _average_core(node)
         if core is None:
             continue
+        averaged_keys = _value_keys(core)
 
         # ① 聚合行自己就看了错误 -> 合规
-        if _is_exclusion_guard(node):
+        if _is_exclusion_guard(node, averaged_keys):
             continue
 
         # ② 分子的来源变量：顺着定义往前一步
         src_names = _identifiers(core) - {"results", "data", "rows"}
-        if not _touches(src_names, SCORE_TOKENS) and not _touches(_identifiers(core), SCORE_TOKENS):
-            continue  # 不是分数聚合
+        if not _touches(_names_that_are_scores(node, core, src_names, parents), SCORE_TOKENS):
+            continue  # 三处证据里没有一处说明它是分数聚合
 
-        # ③ 顺着变量链往上追（最多 3 跳）看有没有过滤：常见合规写法是
-        #    ok = [r for r in results if r.info.get("error") is None]
-        #    rewards = [r.reward for r in ok]
-        #    avg = sum(rewards)/len(rewards)
-        #    只追一跳会漏掉，实测把合规代码判成缺陷。
-        guarded, guard_line = _has_error_guard(src_names, tree, depth=3)
+        # ③ 只在这个聚合 **所在的函数** 里追定义链（最多 3 跳）：跨函数借守卫会漏报，
+        #    而库里同名分数变量很常见（`rewards`/`scores` 到处都是）。
+        scope = _enclosing_function(node, parents) or tree
+        guarded, guard_line = _has_error_guard(src_names, scope, depth=3,
+                                               averaged_keys=averaged_keys)
+        if not guarded:
+            # ④ append 累积形态：`v = []` + `if <guard>: v.append(...)`。
+            #    定义链只能看到 `= []`，看不到累积时做过的筛除。
+            guarded, guard_line = _append_guarded(next(iter(src_names), ""), scope,
+                                                  averaged_keys) if len(src_names) == 1 else (False, None)
         if guarded:
             continue
 
@@ -242,6 +402,7 @@ def rule_a_error_folded(tree: ast.AST, path: str) -> List[Finding]:
                     f"aggregation: {_fmt(node)} (line {getattr(node, 'lineno', 1)})",
                     "error_field_recorded_at_line(s): " + ", ".join(str(x) for x in error_lines[:5]),
                     "score_source_names: " + ", ".join(sorted(src_names)),
+                    "scope: " + (getattr(scope, "name", "<module>")),
                     "upstream_guard: none found"
                     + (f" (checked {guard_line})" if guard_line else ""),
                 ],

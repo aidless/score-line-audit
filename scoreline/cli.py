@@ -15,11 +15,25 @@ import textwrap
 from pathlib import Path
 from typing import List, Tuple
 
-from .rules import Finding, analyze_file, analyze_source
+from . import __version__
+from .rules import RULE_IDS, Finding, analyze_source
+from .sarif import to_sarif
+from .suppress import (
+    code_lines,
+    common_base,
+    fingerprint,
+    inline_ignores,
+    load_baseline,
+    relpath_uri,
+    write_baseline,
+)
 
 EXIT_CLEAN = 0
 EXIT_FINDINGS = 1
 EXIT_USAGE = 2
+# 有文件解析不了 = 这次扫描没覆盖它声称覆盖的范围。必须与「干净」区分开：
+# 否则挂进 CI 时，它会对着一个读不动的仓库报 exit 0（AUDIT-2026-11-12 §2 D3）。
+EXIT_INCOMPLETE = 3
 
 
 # --------------------------------------------------------------- 语料/夹具
@@ -103,6 +117,36 @@ FIXTURES = {
                 files_content[rel] = content
             return files_content
     ''',
+    "A_cross_function_guard": '''
+        def run_one(idx):
+            try:
+                return R(task_id=idx, reward=float(x))
+            except Exception as e:
+                return R(task_id=idx, reward=0.0, info={"error": str(e)})
+
+        def bad(results):
+            rewards = [r.reward for r in results]
+            return sum(rewards) / len(rewards)
+
+        def good(results):
+            rewards = [r.reward for r in results if r.info.get("error") is None]
+            return sum(rewards) / len(rewards)
+    ''',
+    "A_append_guard": '''
+        def run_one(idx):
+            try:
+                return R(task_id=idx, reward=float(x))
+            except Exception as e:
+                return R(task_id=idx, reward=0.0, info={"error": str(e)})
+
+        def display(results):
+            rewards = []
+            for r in results:
+                if r.info.get("error"):
+                    continue
+                rewards.append(r.reward)
+            return sum(rewards) / len(rewards)
+    ''',
     "B_good": '''
         from math import comb
         def display(results):
@@ -127,6 +171,8 @@ CASES: List[Tuple[str, str, str, bool]] = [
     ("ERROR_FOLDED_INTO_SCORE", "A_bad", "记录 error 但算分只读 reward", True),
     ("ERROR_FOLDED_INTO_SCORE", "A_good", "算分前过滤 error/None", False),
     ("ERROR_FOLDED_INTO_SCORE", "A_no_error_field", "库里根本没记 error -> 不适用", False),
+    ("ERROR_FOLDED_INTO_SCORE", "A_cross_function_guard", "兄弟函数同名变量的守卫不能借用 -> 该报", True),
+    ("ERROR_FOLDED_INTO_SCORE", "A_append_guard", "条件 append 已是过滤 -> 不报", False),
     ("DENOMINATOR_DRIFT", "B_bad", "全局 max trial 当每任务分母", True),
     ("DENOMINATOR_DRIFT", "B_good", "每任务自己的 n_i，n_i<k 记不可算", False),
     ("ERROR_TEXT_AS_OUTPUT", "C_bad_return", "except 里把错误文案当 response_text", True),
@@ -145,38 +191,129 @@ def _has(src: str, rule: str) -> bool:
 
 # ------------------------------------------------------------------ 三个命令
 
-def cmd_scan(paths: List[str], as_json: bool) -> int:
+def _collect_targets(paths: List[str]):
+    """返回 (targets, base)；路径不存在时返回 (None, None)。"""
     targets: List[Path] = []
     for p in paths:
         pp = Path(p)
         if not pp.exists():
             print(f"MISSING_PATH: {p}", file=sys.stderr)
-            return EXIT_USAGE
+            return None, None
         if pp.is_dir():
             targets.extend(sorted(x for x in pp.rglob("*.py") if x.is_file()))
         else:
             targets.append(pp)
+    return targets, common_base(targets)
+
+
+def _entry(finding: Finding, fp: str) -> dict:
+    return {"rule": finding.rule, "path": finding.path, "line": finding.line, "fingerprint": fp}
+
+
+def cmd_scan(paths: List[str], fmt: str = "text",
+             baseline: str = None, write_to: str = None) -> int:
+    if baseline and write_to:
+        print("USAGE: --baseline 与 --write-baseline 不能同时用", file=sys.stderr)
+        return EXIT_USAGE
+
+    targets, base = _collect_targets(paths)
+    if targets is None:
+        return EXIT_USAGE
 
     findings: List[Finding] = []
-    for t in targets:
-        try:
-            findings.extend(analyze_file(str(t)))
-        except SyntaxError as e:
-            print(f"SYNTAX_ERROR: {t}: {e}", file=sys.stderr)
+    parsed: List[str] = []
+    unparsed: List[str] = []
+    lines_by_uri: dict = {}
+    suppressed_inline: List[dict] = []
 
-    if as_json:
-        print(json.dumps({"scanned": [str(t) for t in targets],
-                          "findings": [f.as_dict() for f in findings]}, ensure_ascii=False, indent=1))
+    for t in targets:
+        uri = relpath_uri(t, base) if base else t.name
+        try:
+            source = Path(t).read_text(encoding="utf-8", errors="ignore")
+            found = analyze_source(source, uri)
+        except SyntaxError as e:
+            # 解析不了 = 这个文件没被分析过。它既不能算进「扫过」，也不能被静默丢掉。
+            print(f"SYNTAX_ERROR: {t}: {e}", file=sys.stderr)
+            unparsed.append(uri)
+            continue
+        parsed.append(uri)
+        lines = code_lines(source)
+        lines_by_uri[uri] = lines
+        ignores, unknown = inline_ignores(source)
+        for line_no, name in unknown:
+            print(f"UNKNOWN_RULE: {uri}:{line_no} {name!r} "
+                  f"(known: {', '.join(RULE_IDS)})", file=sys.stderr)
+        for f in found:
+            if f.rule in ignores.get(f.line, ()):
+                suppressed_inline.append(
+                    _entry(f, fingerprint(f.rule, f.path, f.line, lines)))
+            else:
+                findings.append(f)
+
+    paired = [(f, fingerprint(f.rule, f.path, f.line, lines_by_uri[f.path]))
+              for f in findings]
+
+    if write_to:
+        write_baseline(write_to, [_entry(f, fp) for f, fp in paired])
+        print(f"BASELINE_WRITTEN: {len(paired)} finding(s) -> {write_to}")
+        if unparsed:
+            print(f"\nINCOMPLETE: {len(unparsed)} of {len(targets)} file(s) could not be "
+                  f"parsed; 这份 baseline 不含它们，不能当完整的存量基线", file=sys.stderr)
+            return EXIT_INCOMPLETE
+        return EXIT_CLEAN
+
+    suppressed_baseline: List[dict] = []
+    if baseline:
+        try:
+            known = load_baseline(baseline)
+        except (OSError, ValueError, KeyError) as e:
+            print(f"BAD_BASELINE: {baseline}: {e}", file=sys.stderr)
+            return EXIT_USAGE
+        remaining = []
+        for f, fp in paired:
+            if known[fp] > 0:
+                known[fp] -= 1
+                suppressed_baseline.append(_entry(f, fp))
+            else:
+                remaining.append((f, fp))
+        paired = remaining
+
+    if fmt == "sarif":
+        print(json.dumps(to_sarif(paired, __version__), ensure_ascii=False, indent=1))
+    elif fmt == "json":
+        print(json.dumps({"targets": [str(t) for t in targets],
+                          "parsed": parsed,
+                          "unparsed": unparsed,
+                          "findings": [f.as_dict() for f, _ in paired],
+                          "suppressed_inline": suppressed_inline,
+                          "suppressed_baseline": suppressed_baseline},
+                         ensure_ascii=False, indent=1))
     else:
-        for f in findings:
+        for f, _ in paired:
             print(f"{f.rule}\t{f.path}:{f.line}\t{f.message}")
             for e in f.evidence:
                 print(f"    {e}")
-        if not findings:
-            print(f"NO_FINDINGS ({len(targets)} file(s) scanned)")
+        if not paired and not unparsed:
+            if suppressed_inline or suppressed_baseline:
+                print(f"NO_NEW_FINDINGS ({len(parsed)} file(s) parsed)")
+            else:
+                print(f"NO_FINDINGS ({len(parsed)} file(s) parsed)")
+        elif not paired:
+            print(f"CLEAN_AMONG_PARSED ({len(parsed)} file(s) parsed)")
         else:
-            print(f"\n{len(findings)} finding(s) in {len(targets)} file(s)")
-    return EXIT_FINDINGS if findings else EXIT_CLEAN
+            print(f"\n{len(paired)} finding(s) in {len(parsed)} file(s) parsed")
+        # 抑制过多少必须打出来：静默吞掉正是本工具在审计里抓的那类毛病。
+        if suppressed_inline:
+            print(f"{len(suppressed_inline)} suppressed by inline comment")
+        if suppressed_baseline:
+            print(f"{len(suppressed_baseline)} suppressed by baseline")
+        if unparsed:
+            print(f"\nINCOMPLETE: {len(unparsed)} of {len(targets)} file(s) could not be parsed "
+                  f"and were NOT analyzed -> results are partial")
+
+    if unparsed:
+        return EXIT_INCOMPLETE
+    return EXIT_FINDINGS if paired else EXIT_CLEAN
 
 
 def cmd_selftest() -> int:
@@ -239,18 +376,27 @@ def cmd_prove_red() -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="scoreline", description="score-line-audit")
+    # 装成命令行之后第一件事就是问版本：`scoreline --version` 必须能答，
+    # 否则只能靠 `pip show` 反推，CI 里也没法把版本写进 SARIF 之外的日志。
+    ap.add_argument("--version", action="version", version=f"scoreline {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_scan = sub.add_parser("scan", help="扫描 Python 源文件/目录")
     p_scan.add_argument("paths", nargs="+")
-    p_scan.add_argument("--json", action="store_true")
+    p_scan.add_argument("--format", choices=("text", "json", "sarif"), default="text")
+    p_scan.add_argument("--json", action="store_true", help="--format json 的旧写法")
+    p_scan.add_argument("--baseline", default=None,
+                        help="已知发现的指纹清单；命中的不再报，只计数")
+    p_scan.add_argument("--write-baseline", default=None, metavar="PATH",
+                        help="把当前发现写成 baseline（存量冻结用）")
 
     sub.add_parser("selftest", help="每条规则坏例必报 + 好例不报")
     sub.add_parser("prove-red", help="变异测试：断言必须会红")
 
     args = ap.parse_args(argv)
     if args.cmd == "scan":
-        return cmd_scan(args.paths, args.json)
+        fmt = "json" if args.json else args.format
+        return cmd_scan(args.paths, fmt, args.baseline, args.write_baseline)
     if args.cmd == "selftest":
         return cmd_selftest()
     if args.cmd == "prove-red":

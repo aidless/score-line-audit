@@ -123,3 +123,16 @@ def test_selftest_includes_the_corpus_false_positive_guard():
 def test_prove_red_covers_rule_c():
     r = run_cli("prove-red")
     assert "disable_rule_C" in r.stdout, r.stdout
+
+
+def test_version_flag_matches_package_version():
+    """`scoreline --version` 与 `scoreline/__init__.py` 的 `__version__` 必须同一个数。
+
+    装成命令行工具（pyproject 的 console_scripts）之后，用户问版本的第一入口就是它；
+    两处各写一个数，迟早漂移成「报的版本不是跑的那份代码」。
+    """
+    from scoreline import __version__
+
+    r = run_cli("--version")
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert r.stdout.strip() == f"scoreline {__version__}"

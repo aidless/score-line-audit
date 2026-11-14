@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "score-line-audit"
+version = "0.3.0"
+description = "静态扫描评测 harness：找出「错误被算成答错」「pass^k 分母漂移」「错误文案当模型输出」"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Quality Assurance",
+]
+# 运行时只用标准库：装完即可跑，不需要为一行静态检查拉一堆依赖。
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7",
+    "jsonschema>=4",
+]
+
+[project.scripts]
+scoreline = "scoreline.cli:main"
+
+[tool.setuptools]
+packages = ["scoreline"]
+
+[tool.setuptools.package-data]
+scoreline = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = [
+    # 语料里的正则字面量会刷 SyntaxWarning；那是被扫描对象的写法，不是本项目的问题。
+    "ignore::SyntaxWarning",
+]

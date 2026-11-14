@@ -1,0 +1,83 @@
+name: scoreline
+
+# 三道门各自能红，缺一条这个 workflow 就是装饰：
+#   pytest     -> 规则行为回归
+#   selftest   -> 每条规则「坏例必报 + 好例不报」（假阳守卫）
+#   prove-red  -> 变异测试，证明上面的断言在机制被关掉时真的会红
+# 最后一步 dogfood：用工具扫自己的源码，产出 SARIF 上传到 code scanning。
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # code scanning 上传 SARIF 需要；私有仓库还要先启用 GitHub Advanced Security，
+      # 否则 upload-sarif 会 403。公共仓库直接可用。
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装（含 dev 依赖）
+        run: |
+          python -m pip install --upgrade pip
+          pip install '.[dev]'
+
+      - name: 版本号必须与包内的 __version__ 一致
+        run: scoreline --version
+
+      - name: 单元测试
+        run: python -m pytest -q
+
+      - name: 规则自检（坏例必报 / 好例不报）
+        run: python -m scoreline selftest
+
+      - name: 变异测试（证明断言会红）
+        run: python -m scoreline prove-red
+
+      - name: 自扫并产出 SARIF
+        run: |
+          set +e
+          scoreline scan scoreline/ --format sarif > scoreline.sarif
+          code=$?
+          set -e
+          echo "scoreline exit=$code"
+          if [ "$code" -eq 3 ]; then
+            echo "::error::扫描不完整（有文件未解析），这份 SARIF 不能当基线用"
+            exit 3
+          fi
+          # 0 = 干净，1 = 有发现。有发现不等于构建失败 —— 让 SARIF 上去，
+          # 由 code scanning 的 alert 规则决定要不要拦，别在这里把信号吞掉。
+          exit 0
+
+      - name: 自扫结果必须是合法 SARIF
+        run: |
+          python - <<'PY'
+          import json, sys
+          from jsonschema import Draft4Validator
+          schema = json.load(open("schema/sarif-schema-2.1.0.json"))
+          doc = json.load(open("scoreline.sarif"))
+          errors = sorted(Draft4Validator(schema).iter_errors(doc), key=lambda e: list(e.path))
+          if errors:
+              for e in errors[:5]:
+                  print(list(e.path), e.message[:200])
+              sys.exit(f"{len(errors)} schema error(s)")
+          print("sarif ok:", len(doc["runs"][0]["results"]), "result(s)")
+          PY
+
+      - name: 上传 SARIF
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: scoreline.sarif
+          category: scoreline

@@ -18,9 +18,23 @@
 
 ## 用法
 
+装成命令行（推荐，装完在任意目录可用；零运行时依赖）：
+
+```bash
+pipx install .            # 或 pip install .
+scoreline --version       # 打印的版本 = scoreline/__init__.py 里的 __version__
+scoreline scan path/to/harness/
+```
+
+不装也能跑（仓库根目录下）：
+
 ```bash
 python3 -m scoreline scan path/to/harness/          # 有发现 exit 1；干净 exit 0；路径不存在 exit 2
-python3 -m scoreline scan --json path/to/file.py    # 机器可读
+                                                    # 有文件解析不了 -> exit 3（结果不完整，不算干净）
+python3 -m scoreline scan --format json  path/      # 机器可读（--json 是它的旧写法）
+python3 -m scoreline scan --format sarif path/      # SARIF 2.1.0，GitHub code scanning 直接吃
+python3 -m scoreline scan --write-baseline base.json path/   # 冻结存量
+python3 -m scoreline scan --baseline base.json path/         # 只报新引入的
 python3 -m scoreline selftest                       # 每条规则「坏例必报 + 好例不报」
 python3 -m scoreline prove-red                      # 变异测试：关掉规则，断言必须变红
 ```
@@ -32,12 +46,14 @@ $ python3 -m scoreline selftest
 PASS  ERROR_FOLDED_INTO_SCORE  A_bad                    expected=hit     got=hit
 PASS  ERROR_FOLDED_INTO_SCORE  A_good                   expected=silent  got=silent
 PASS  ERROR_FOLDED_INTO_SCORE  A_no_error_field        expected=silent  got=silent
+PASS  ERROR_FOLDED_INTO_SCORE  A_cross_function_guard   expected=hit     got=hit
+PASS  ERROR_FOLDED_INTO_SCORE  A_append_guard           expected=silent  got=silent
 PASS  DENOMINATOR_DRIFT        B_bad                    expected=hit     got=hit
 PASS  DENOMINATOR_DRIFT        B_good                   expected=silent  got=silent
 PASS  ERROR_TEXT_AS_OUTPUT     C_bad_return             expected=hit     got=hit
 PASS  ERROR_TEXT_AS_OUTPUT     C_good                   expected=silent  got=silent
 PASS  ERROR_TEXT_AS_OUTPUT     C_ingestion_not_scoring expected=silent  got=silent
-SELFTEST PASS (8 cases)
+SELFTEST PASS (10 cases)
 
 $ python3 -m scoreline prove-red
 MUTATION disable_rule_A: turned_red=True
@@ -61,9 +77,134 @@ PROVE-RED PASS
 
 **正常跑满时不会咬人。** 说「这个 harness 的分数是错的」需要它自己的运行日志；本工具不做这个判断。
 
+## 退出码（挂 CI 时按这个判）
+
+| 码 | 含义 |
+|---|---|
+| 0 | 干净：所有目标文件都解析成功，且零发现 |
+| 1 | 有发现 |
+| 2 | 用法错误：路径不存在 |
+| 3 | **不完整**：至少一个目标文件解析失败，它**没有被分析**。此时结果只是部分结果，不能当「干净」 |
+
+`scan --format json` 输出六个键：`targets` / `parsed` / `unparsed` / `findings` /
+`suppressed_inline` / `suppressed_baseline`。`targets` 是「打算扫的」，`parsed` 是
+「真的扫到的」——两者不等就说明有文件被跳过。后两个键是**被抑制掉的**发现（有人替我
+们判过「这条不用报」），它们不算发现，但不该消失。
+
+### 仓库里已经有一个 CI（`.github/workflows/scan.yml`）
+
+它跑四件事，缺一条这个 workflow 就是装饰：
+
+| 步骤 | 挡住什么 |
+|---|---|
+| `pytest` | 规则行为回归 |
+| `selftest` | 每条规则「坏例必报 + 好例不报」——只有坏例会报的门，靠放宽到全报也能过 |
+| `prove-red` | 变异测试：关掉规则，断言必须变红。证明上面两道真的会红 |
+| 自扫 → SARIF → code scanning | dogfood，同时把结果上传成 alert |
+
+两处刻意的取舍：
+
+- `scoreline scan` 返回 1（有发现）时**不让 job 失败**，照常上传 SARIF。有发现是个信号，
+  该不该拦由 code scanning 的 alert 规则决定；在 shell 里 `exit 1` 会把信号变成红叉，
+  人会开始忽略它。
+- 唯一让 job 真的失败的非零码是 **3（不完整）**：有文件没解析成功时，这份 SARIF 缺了
+  一部分，当基线用等于把未知当干净。
+
+上传 SARIF 需要 `security-events: write`；公共仓库直接可用，私有仓库要先启用
+GitHub Advanced Security，否则 `upload-sarif` 会 403。这条是仓库设置问题，改 YAML 救不了。
+
+## 抑制：行内注释与 baseline
+
+两件都是抄成熟工具的**机制**，不是抄形式（依据原文与链接见 `reports/EXTERNAL-STANDARDS.md`）。
+
+```python
+return sum(rewards) / len(rewards)  # scoreline: ignore[ERROR_FOLDED_INTO_SCORE]
+```
+
+- **带规则名才推荐**。bandit 对 `# nosec` 给的理由是：只写裸抑制，会把**以后**加到同一
+  行的**别的**缺陷一起吞掉。`# scoreline: ignore`（不带中括号）也支持，抑制该行全部规则。
+- 只作用于**注释所在的那一行**，不猜「附近的发现」：范围模糊的抑制没法在 code review 里逐条核。
+- 规则名拼错 → stderr 打 `UNKNOWN_RULE`，且**不会**退化成「全都抑制」。
+- 抑制了多少条一定打出来（`N suppressed by inline comment` / `N suppressed by baseline`）。
+  静默吞掉正是本工具在审计里抓的那类毛病。全部被抑制时打 `NO_NEW_FINDINGS`，不是 `NO_FINDINGS`。
+
+baseline 的指纹 = `sha256(规则 + 相对路径 + 该行代码文本)[:16]`，代码文本剥掉注释与空白：
+
+| 动作 | 指纹 | 结果 |
+|---|---|---|
+| 加空行 / 改注释 / 重排缩进 | 不变 | 仍算已知，不报 |
+| 改聚合表达式本身 | 变 | 重新报出来 |
+
+用**行号**匹配的 baseline 一周就废（加个 import 全体漂移），所以这里用的是 SARIF
+`partialFingerprints` 的同一套指纹。重复指纹按计数消耗，一个条目只吃掉一条发现。
+
+## 射程（哪些写法认、哪些不认）
+
+`ERROR_FOLDED_INTO_SCORE` 的守卫检测**只在一个函数作用域内**做数据流，不跨函数。
+这是刻意的：跨作用域按变量名找定义会借到别的函数的守卫（假阴性）。
+因此下面这些写法**会漏报**：
+
+- 过滤在外层函数做，聚合在内层函数（`def f(xs): return avg(g(xs))`）；
+- 分数由类属性/`self.` 传递，中间隔了方法调用；
+- 聚合用 `np.mean(...)` / `pd.Series.mean()` / `statistics.mean(...)` / `groupby(...)`——只认 `sum(x)/len(x)` 形态；
+- 错误标记存在文件之外的约定里（返回值 `None` 表示失败但没有 error 字段）。
+
+认的过滤写法（都在 `tests/test_audit_fixes.py` 里各有一条断言）：
+
+```python
+rewards = [r.reward for r in results if r.info.get("error") is None]   # 推导式
+keep = [...]; sum(keep) / len(keep)                                     # 先落变量
+rewards = []
+for r in results:
+    if r.info.get("error") is None: rewards.append(r.reward)            # 条件 append
+for r in results:
+    if r.info.get("error"): continue
+    rewards.append(r.reward)                                            # 先 continue
+for r in results:
+    if not r.info: continue
+    rewards.append(r.reward)                                            # 空容器
+```
+
+反向守卫：把上面任一过滤条件删掉、或换成与被平均的量无关的条件
+（`if r.temperature is not None`），必须照报——否则「沉默」只是因为我放宽到不认识缺陷了。
+
+「这是不是分数聚合」有三处独立证据，命中任一处即判：分子名含分数词、所在函数名含
+分数词、聚合结果赋给的名字含分数词。用全语料 1059 个 `.py` 实测，这条判据放过
+**32/66** 个 `sum/len` 聚合点（改之前是 40/66）；剩下的多标签投票/计数量，不是分数。
+
+**这组数字现在有断言锁**（`tests/test_range_metrics.py`）：66 / 32 / 40 三个数写死，
+改判据或换语料会让测试变红，逼着同步改这里和审计报告的口径 —— 一次性读数留在文档里
+会腐化，变成「我记得当时测过」。同一个文件还钉了两条**已知漏报**：
+
+- `f1_list`（`lm-evaluation-harness/.../afriqa/utils.py`）、`bleu`/`rouge` 这类指标名的
+  平均会被放过，因为 `SCORE_TOKENS` 里没有这些词。加词表能修，但会同时放大
+  `sum(lengths)/len(lengths)` 这类普通均值的假阳，代价不对称，先记账不动。
+- `sum(vals)/len(vals)` 既无分数名、函数名也不像、赋值目标也没有 —— 三处证据全缺席时
+  保持沉默。这是保守的代价，不是可以靠调宽修掉的东西。
+
+反证也在这个文件里：把判据退回「只看分子名」，`function_name_kept` / `assignment_target_kept`
+两例立刻翻成跳过；给词表补上 `f1`，`f1_list` 立刻不再被放过。两条都用 `monkeypatch`
+真改生产代码后跑，不是靠读代码推断。
+
 ## 它做不到什么
 
 - 只看静态语法，不执行、不读运行结果。
 - 判不了「某条错误文案在这个模型上到底触发了几次」——那要看日志。
 - `ERROR_TEXT_AS_OUTPUT` 的赋值形态是弱信号（裸变量名），因此加了「所在函数必须涉及评分/解码」的场景约束；`return` 形态是强信号（输出字段名），不加这个约束。
+- 只认 `sum(x)/len(x)` 与 `comb(c,k)/comb(n,k)`；`np.mean` / pandas 聚合扫不到（未实现，不是已排除）。
 - 目前只支持 Python。
+- SARIF 里**不写** `fixes` 与 `codeFlows`：本工具没有自动修复、也没有数据流引擎，写出来是编的。
+  `level` 只有一轴（`error`/`warning`），没有 bandit 那种 `severity × confidence` 双轴——
+  三条规则撑不起双轴，硬做就是假精度。
+
+## 两把「仓库尺」不是同一把
+
+`scoreline/arithmetic.py` 里有两个复刻函数，报告引用数字时必须写明用的是哪个：
+
+| 函数 | 分母 | 何时与仓库行为一致 |
+|---|---|---|
+| `repo_pass_hat_k_strict(rows)` | `len({trial})`——严格按 `run.py:184` | 任何情况；重复 trial 时能算出 `pass^k > 1`（不是概率），用 `pass_hat_exceeding_one` 显式标出 |
+| `repo_pass_hat_k(trials)` | `max(每任务行数)`——旧版近似 | 仅当 trial 编号稠密且不重复 |
+
+重复 trial 是可达的：`run.py:59-61` 直接用 `config.task_ids` 不去重，
+`tau_bench/types.py:84` 是用户可传的 `List[int]`。

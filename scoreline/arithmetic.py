@@ -1,10 +1,14 @@
 """分母漂移的算术后果，可独立复算。
 
-两把尺：
-  repo_pass_hat_k      复刻 tau-bench `run.py:184-199` 的算法——全局 max trial 当每任务分母。
-  per_task_pass_hat_k  每任务用自己的 n_i；n_i < k 时记 None（「不可算」），不折成 0。
+三把尺：
+  repo_pass_hat_k        旧版近似——全局 **行数最大值** 当每任务分母。trial 稠密时与仓库一致，
+                         但 `run.py:184` 用的是 `len(set(trial))`，两者不是同一把尺（见下）。
+  repo_pass_hat_k_strict 严格复刻 `run.py:184-199`——分母是 **去重后的 trial 个数**。
+                         重复 trial 落盘时它与行数尺分叉，且能算出 pass^k > 1。
+  per_task_pass_hat_k    每任务用自己的 n_i；n_i < k 时记 None（「不可算」），不折成 0。
 
-两把尺在「所有任务都跑满」时给同一答案；只有在行数不齐（异常、断点续跑、任务被跳过）时分开。
+两把「仓库尺」在 trial 编号稠密且不重复时给同一答案；只有在行数不齐（异常、断点续跑、
+任务被跳过）或 trial 重复落盘时分开。**报告里的数字用哪把尺必须写明**。
 """
 from __future__ import annotations
 
@@ -12,12 +16,45 @@ from math import comb
 from typing import Dict, List, Optional
 
 
+def _is_success(reward: float) -> bool:
+    return (1 - 1e-6) <= reward <= (1 + 1e-6)
+
+
 def _c_per_task(trials: Dict[int, List[float]]) -> Dict[int, int]:
-    return {t: sum(1 for r in rs if (1 - 1e-6) <= r <= (1 + 1e-6)) for t, rs in trials.items()}
+    return {t: sum(1 for r in rs if _is_success(r)) for t, rs in trials.items()}
+
+
+def repo_pass_hat_k_strict(rows: List[tuple]) -> Dict[int, float]:
+    """严格复刻 `run.py:184-199`。`rows` 是 `(task_id, trial, reward)` 三元组，与落盘的行一一对应。
+
+    关键差别：`num_trials = len({trial})`（去重），而 c 按 **行** 数。
+    因此同一 (task, trial) 重复落盘时 c 会超过分母，比值可以 > 1 —— 这不是概率。
+    这个后果是原算法自带的，不是本函数的 bug；用 `pass_hat_exceeding_one` 把它显式标出来。
+    """
+    rows = list(rows)
+    num_trials = len({trial for _, trial, _ in rows})
+    c_per: Dict[int, int] = {}
+    for task_id, _trial, reward in rows:
+        c_per[task_id] = c_per.get(task_id, 0) + (1 if _is_success(reward) else 0)
+
+    out: Dict[int, float] = {}
+    for k in range(1, num_trials + 1):
+        s = sum(comb(c, k) / comb(num_trials, k) for c in c_per.values())
+        out[k] = s / len(c_per) if c_per else 0.0
+    return out
+
+
+def pass_hat_exceeding_one(results: Dict[int, float]) -> List[int]:
+    """哪些 k 上的 pass^k 超过 1。>1 就不是概率，报告里不能当正常数字抄。"""
+    return sorted(k for k, v in results.items() if v is not None and v > 1 + 1e-9)
 
 
 def repo_pass_hat_k(trials: Dict[int, List[float]]) -> Dict[int, float]:
-    """复刻仓库算法：`num_trials = len(set(trial))`，所有任务共用这个分母。"""
+    """旧版近似：`num_trials = max(每任务行数)`。
+
+    ⚠️ 与 `run.py:184` 的 `len(set(trial))` 不是同一把尺。trial 编号稠密且不重复时两者相等，
+    重复 trial 落盘时分叉（此时请用 `repo_pass_hat_k_strict`，它才复刻仓库行为）。
+    """
     num_trials = max((len(v) for v in trials.values()), default=0)
     c_per = _c_per_task(trials)
     out: Dict[int, float] = {}
