@@ -185,3 +185,28 @@ tau-bench 的 README 自己声明 outdated、推荐 τ³-bench（`tau2-bench`）
    新仓直接把 `max_k` 收到 `min_i n_i`。两者都避免把不存在的试验折成 0，但不是同一个数。
 
 所以本文所有「缺陷的代价」只对 **tau-bench 旧仓**成立。对外叙述必须带这句限定。
+
+## 七之二、对照：tau2 的指标层怎么处理「不知道」
+
+上一节说 tau2 把 tau-bench 那两处缺陷都修了。进一步看它的质量指标，会发现那不是两处
+孤立补丁，而是一条一致的写法：**能算就算，不能算就说不能算，绝不折成一个数**。
+
+三个例子（都在 `/tmp/tau2-bench`，HEAD `c06b07dd7c4d`）：
+
+| 位置 | 写法 | 如果不这么写会怎样 |
+|---|---|---|
+| `src/tau2/metrics/call_quality.py:124-130` | `interaction_outcome` 返回三态 `FAIL` / `PASS` / `UNSCORED`；`if failed + unknown < 2: return PASS`，否则 `UNSCORED` | 把 `unknown` 当 0 就是「没测出来 = 通过」，分数虚高 |
+| `src/tau2/metrics/call_quality.py:174-176` | `if not (_complete(naturalness) and _complete(fidelity)): return len(eligible), None` | 评委没跑完就按 0 个 issue 算，等于白送分 |
+| `src/tau2/metrics/agent_metrics.py:139-145` | 显式剔除 `INFRASTRUCTURE_ERROR` 并 `logger.warning("Excluding N ...")` | 基础设施崩了算模型答错，就是 tau-bench 那条 A 类缺陷 |
+
+**这就是「修好了的仓长什么样」的具体样子**：不是把 `sum/len` 改对，而是让「不可计分」
+成为一个能向上传播的值（`None` / `UNSCORED`），并且剔除时留下日志。
+
+反过来说，这也标出了本工具的边界：它抓的是**二值折叠**（错误 → 0 分、异常 → 占位值）。
+像 tau2 这种三态设计，工具不该报 —— 事实也是 0 命中。但**「0 命中」在这里仍然不等于
+「设计正确」**：工具只看得见「有没有排除」，看不见「未计分该不该向上传播」。
+后者要靠人读。
+
+所以两个仓放在一起才是完整的证据：
+- tau-bench 旧版：`sum(rewards)/len(rewards)` + `len(set(trial))` → 工具报 2 条，离线复算证明注入后真的会改分；
+- tau2 新版：同一个位置改成分组 + 剔除 + 三态 → 工具 0 条，人工读代码确认修法成立。
