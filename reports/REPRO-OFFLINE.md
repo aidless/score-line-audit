@@ -163,3 +163,25 @@ S2/S3 唯一的价值是「拿到一份自己产的 results 文件」，而 S0 �
   两条都需要本机语料。实测 `HOME=/tmp/emptyhome` 下是 **4 passed + 2 skipped**。
 
 这样 CI 不会因为「没有语料所以全 skip」而变成假绿，也不会把 50 MB 数据塞进仓库。
+
+---
+
+## 七、下游已经修了（别把历史问题当现状讲）
+
+tau-bench 的 README 自己声明 outdated、推荐 τ³-bench（`tau2-bench`）。查了新仓
+（HEAD `c06b07dd7c4d4ec61ba6ff9bcdf0b15dd7ef36d4`，660 个 `.py`）：
+
+- **分母漂移已修**：`src/tau2/metrics/agent_metrics.py:178` 在 `groupby("task_id")` 内用
+  `len(df)` 当分母；`:125` 不可算时 `raise ValueError`；`:156-166` 把 `max_k` 收缩到最小任务行数并 warn。
+- **错误折叠已修**：`:139-145` 显式过滤 `TerminationReason.INFRASTRUCTURE_ERROR` 并打印
+  `Excluding N infrastructure error simulation(s) from metrics.`；`avg_reward`（`:239`）用过滤后的 df；
+  `infra_error_count`（`:28`）单独计量。
+
+注意两件事：
+
+1. `scoreline scan /tmp/tau2-bench` 报 `NO_FINDINGS (660 files)`，**但这个 0 不是证据** ——
+   新仓用 pandas 聚合，在射程外。上面那两条是人工读代码确认的。
+2. 我的 `compute_corrected` 在 k 上限上不如新仓严格：我只在 `n_i >= k` 的任务上平均，
+   新仓直接把 `max_k` 收到 `min_i n_i`。两者都避免把不存在的试验折成 0，但不是同一个数。
+
+所以本文所有「缺陷的代价」只对 **tau-bench 旧仓**成立。对外叙述必须带这句限定。
