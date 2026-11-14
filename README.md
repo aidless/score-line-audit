@@ -77,6 +77,20 @@ PROVE-RED PASS
 
 **正常跑满时不会咬人。** 说「这个 harness 的分数是错的」需要它自己的运行日志；本工具不做这个判断。
 
+### 这件事已经被离线算清楚了，不用真跑模型
+
+`experiments/tau_bench_offline.py` 把上游 `display_metrics` 的源码按 AST 取出来原样 `exec`，
+喂官方 `historical_trajectories/` 的 4 份真实 results，结论（详见 `reports/REPRO-OFFLINE.md`）：
+
+- 那 4 次真实 run 里 `info` 带 `error` 的行数为 **0**，每任务 trial 数完全相等 →
+  **已发布成绩不受这两处缺陷影响**（「没触发」，不是「不会触发」）。
+- 注入故障才咬人：115 个任务里 10 个整轮 API 失败，上游 Pass^1 从 0.6043 掉到 0.5674（**−0.0370**）。
+- 简单「剔除故障任务」会**抬分**（同一场景 0.6214），因为坏任务被一起删掉 ——
+  正确做法是连覆盖率一起报，不是拿它替换 headline。
+
+零 API 成本，`python3 experiments/tau_bench_offline.py --tau-bench <tau-bench 仓库>` 可重跑；
+`tests/test_offline_repro.py` 的 5 条断言守着这些数字（语料不在本机时整体 skip，不算通过）。
+
 ## 退出码（挂 CI 时按这个判）
 
 | 码 | 含义 |
@@ -192,6 +206,8 @@ for r in results:
 - 判不了「某条错误文案在这个模型上到底触发了几次」——那要看日志。
 - `ERROR_TEXT_AS_OUTPUT` 的赋值形态是弱信号（裸变量名），因此加了「所在函数必须涉及评分/解码」的场景约束；`return` 形态是强信号（输出字段名），不加这个约束。
 - 只认 `sum(x)/len(x)` 与 `comb(c,k)/comb(n,k)`；`np.mean` / pandas 聚合扫不到（未实现，不是已排除）。
+- 不判「这个缺陷让某个已发布数字错了几分」——那要跑它的代码或读它的日志。
+  `reports/REPRO-OFFLINE.md` 只对 tau-bench 的 `display_metrics` 做了这一步，其它仓库没做。
 - 目前只支持 Python。
 - SARIF 里**不写** `fixes` 与 `codeFlows`：本工具没有自动修复、也没有数据流引擎，写出来是编的。
   `level` 只有一轴（`error`/`warning`），没有 bandit 那种 `severity × confidence` 双轴——
