@@ -227,6 +227,19 @@ A 规则本来就不该管它。只看 A 类真正适用的文件（含 error di
 时，`lm_eval/api/metrics.py:266` 的 `np.mean(score_list)`（纯 exact_match 工具函数）
 和 `cnn_dailymail/utils.py:120` 的 `F1.mean()`（BERTScore 张量均值）立刻被误报。
 
+**另有两条「证据不足就沉默」，是被 tau2-bench 的假阳逼出来的**：
+
+- 聚合的接收者来自**别的函数的返回值**（`df, n = prepare_dfs(results)`）——过滤可能写在那
+  个函数里，静态看不到；
+- 接收者是**在某个 `if` 里 append 出来**的（`if trial.status == SCORED: ...append(...)`）
+  ——那个条件就是在筛样本，不管它用不用 `error` 这个词。
+
+这两类如果报出来，就是在猜。代价要认：**跨函数传进来的脏数据，这条规则抓不到。**
+
+**tau2-bench 上的实测**（660 py，HEAD `c06b07dd7c4d`）：加规则 D 后先报 2 条，逐条读源码确认
+都是上面那两类证据不足，修完是 `NO_FINDINGS`。所以 tau2 的 0 不再是「不知道」，而是
+「看见 2 个疑似点、判定证据不足」——见 `reports/RULE-D-2026-11-14.md`。
+
 **语料上的实测**：1059 个文件里规则 D 命中 **16** 条，全部带强证据，且全是同一个形态 ——
 `lm-evaluation-harness` 的 8 个摘要类任务模板（careqa / meddialog / mediqa_qa2019 /
 medtext / meqsum / mimic_repsum / mts_dialog / olaph），每个的 `bleurt_scores` 与

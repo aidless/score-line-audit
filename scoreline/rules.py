@@ -548,6 +548,12 @@ def _assignment(node: ast.AST):
                 names.append(t.attr.lower())
             elif isinstance(t, ast.Subscript):
                 names.append(_fmt(t).lower())
+            elif isinstance(t, (ast.Tuple, ast.List)):
+                # `df, n = prepare_dfs(results)`：解包后的每个名字都指向同一个来源，
+                # 不展开就查不到它的赋值语句，规则 D 会以为「没有过滤」。
+                for e in t.elts:
+                    if isinstance(e, ast.Name):
+                        names.append(e.id.lower())
         return names, node.value
     if isinstance(node, ast.AnnAssign) and node.value is not None:
         names = []
@@ -680,6 +686,19 @@ _REDUCER_MODULES = ("np", "numpy", "statistics", "st")
 # 排除痕迹：这些调用一旦出现在聚合的接收者链上，说明作者已经处理过脏行。
 _EXCLUSION_ATTRS = ("query", "dropna", "notna", "isna", "drop_duplicates")
 _ERROR_WORDS = ("error", "exception", "traceback", "infra")
+# 这些调用是「从原始数据构造」，能不能看到过滤由它们自己的实参决定；
+# 其他函数调用的返回值一律视为「可能已在别处处理过」——证据不足就沉默。
+_CONSTRUCTORS = (
+    "DataFrame",
+    "Series",
+    "read_csv",
+    "read_json",
+    "read_parquet",
+    "list",
+    "dict",
+    "array",
+    "np.array",
+)
 
 
 def _has_error_channel(tree: ast.AST) -> bool:
@@ -797,6 +816,8 @@ def _has_exclusion_chain(node: ast.Call, parents: dict) -> bool:
             return False
         if _mentions_exclusion(expr):
             return True
+        if _built_by_conditional_append(expr, scope, parents):
+            return True
         # 接收者常是 `ok["reward"]` 这种下标：过滤写在 `ok` 的赋值上，
         # 所以要顺着表达式里出现的每个 Name 追它的来源，不能只看顶层是不是 Name。
         for sub in ast.walk(expr):
@@ -806,11 +827,22 @@ def _has_exclusion_chain(node: ast.Call, parents: dict) -> bool:
             for stmt in ast.walk(scope):
                 if not isinstance(stmt, (ast.Assign, ast.AnnAssign)):
                     continue
-                targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
-                if not any(isinstance(t, ast.Name) and t.id == sub.id for t in targets):
+                names, value = _assignment(stmt)
+                if not names or sub.id.lower() not in names:
                     continue
-                if walk_expr(stmt.value, depth - 1):
+                if walk_expr(value, depth - 1):
                     return True
+                # 数据是别的函数算好传进来的（`df, n = prepare_dfs(results)`）：
+                # 过滤可能发生在那个函数里，静态看不到 —— 证据不足，沉默。
+                if isinstance(value, ast.Call) and _call_name(value) not in _CONSTRUCTORS:
+                    if not _mentions_exclusion(value):
+                        return True
+                if isinstance(value, ast.Tuple):
+                    if any(
+                        isinstance(e, ast.Call) and _call_name(e) not in _CONSTRUCTORS
+                        for e in value.elts
+                    ):
+                        return True
         return False
 
     return walk_expr(recv, 4)
@@ -824,6 +856,37 @@ def _agg_names(expr: ast.AST) -> Set[str]:
             names.add(node.value)
     return names
 
+
+
+
+def _inside_if(node: ast.AST, parents: Dict[ast.AST, ast.AST]) -> bool:
+    cur = parents.get(node)
+    while cur is not None:
+        if isinstance(cur, (ast.If, ast.IfExp)):
+            return True
+        cur = parents.get(cur)
+    return False
+
+
+def _built_by_conditional_append(expr: ast.AST, scope: ast.AST, parents: dict) -> bool:
+    """接收者是不是在某个 `if` 里被 `append` 出来的。
+
+    `if trial.status == TrialStatus.SCORED: task_rewards[k].append(trial.reward)`
+    已经滤掉了未评分的 trial，但条件里的枚举名不含 error 字样，规则 D 看不见。
+    这类属于**证据不足**：无法静态判断那个条件是不是在筛错误，按纪律沉默。
+    """
+    names = {n.id for n in ast.walk(expr) if isinstance(n, ast.Name)}
+    for node in ast.walk(scope):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "append"
+        ):
+            continue
+        base = node.func.value
+        if isinstance(base, ast.Name) and base.id in names and _inside_if(node, parents):
+            return True
+    return False
 
 
 def _except_fed_lines(expr: ast.AST, scope: ast.AST) -> List[int]:

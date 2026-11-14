@@ -197,3 +197,79 @@ def test_evidence_names_the_error_branch() -> None:
     assert any("error_branch_feeds_input_at_line(s): 8" == e for e in findings[0].evidence), (
         findings[0].evidence
     )
+
+
+# ---- tau2-bench 上撞出来的两类「证据不足」，沉默比报警更诚实 ----------------
+
+
+def _findings(src):
+    return analyze_source(textwrap.dedent(src))
+
+CROSS_FUNCTION_FILTER = """
+import pandas as pd
+
+def prepare(results):
+    df = pd.DataFrame(results)
+    return df, len(df)
+
+def metrics(results):
+    try:
+        df, n = prepare(results)
+    except Exception as exc:
+        print(exc)
+    error_count = int(df["error"].notna().sum()) if "error" in df.columns else 0
+    return df.reward.mean(), error_count
+"""
+
+CONDITIONAL_APPEND = """
+from statistics import mean
+
+def summarize(trials):
+    errors = [t for t in trials if t.status == "error"]
+    scores = []
+    for trial in trials:
+        if trial.status == "scored":
+            scores.append(trial.reward)
+    return mean(scores), len(errors)
+"""
+
+
+def test_filter_in_the_caller_counts_as_insufficient_evidence():
+    """`df, n = prepare(results)`：过滤在 `prepare` 里，静态看不到。
+
+    tau2-bench `src/tau2/metrics/agent_metrics.py:239` 就是这一形态 ——
+    过滤发生在同文件 `get_metrics_df` 的 `:145`，但聚合在另一个函数。
+    规则 D 只认同一函数内的排除痕迹，所以这类必须沉默，不能报。
+    """
+    assert _findings(CROSS_FUNCTION_FILTER) == []
+
+
+def test_mutation_treating_callee_return_as_raw_data_turns_it_red(monkeypatch):
+    """反证：把 `prepare` 当成构造函数（假装它不处理数据），假阳必须回来。"""
+    from scoreline import rules as R
+
+    monkeypatch.setattr(R, "_CONSTRUCTORS", R._CONSTRUCTORS + ("prepare",))
+    found = _findings(CROSS_FUNCTION_FILTER)
+    assert any(f.rule == "DATAFRAME_ERROR_FOLDED" for f in found), [
+        (f.rule, f.line) for f in found
+    ]
+
+
+def test_append_inside_an_if_counts_as_insufficient_evidence():
+    """`if trial.status == "scored": scores.append(...)` —— 条件在筛，但字面不含 error。
+
+    tau2-bench `src/tau2/metrics/benchmark.py:510` 是这一形态。静态判不出
+    `status == "scored"` 算不算「排除错误样本」，按纪律沉默。
+    """
+    assert _findings(CONDITIONAL_APPEND) == []
+
+
+def test_mutation_ignoring_the_if_guard_turns_it_red(monkeypatch):
+    """反证：让 `_inside_if` 恒为假（假装没看见那个 if），假阳必须回来。"""
+    from scoreline import rules as R
+
+    monkeypatch.setattr(R, "_inside_if", lambda node, parents: False)
+    found = _findings(CONDITIONAL_APPEND)
+    assert any(f.rule == "DATAFRAME_ERROR_FOLDED" for f in found), [
+        (f.rule, f.line) for f in found
+    ]
