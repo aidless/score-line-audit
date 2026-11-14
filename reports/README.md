@@ -1,4 +1,4 @@
-# 样例报告：在一份真实 harness 上跑出来的四个发现
+# 样例报告：在一份真实 harness 上跑出来的二十个发现
 
 语料：**六个目录**共 1059 个 `.py`——其中五个公开评测仓库的浅克隆（`git clone --depth 1`，
 `git rev-list --count HEAD` 均为 1）占 **1053** 个，另 6 个是本仓库自己的 scratch
@@ -14,6 +14,7 @@
 | 2 | `DENOMINATOR_DRIFT` | `tau-bench/tau_bench/run.py:195` | `pass^k` 的分母是 `num_trials = len(set(r.trial))`（`:184`），所有任务共用 |
 | 3 | `ERROR_TEXT_AS_OUTPUT` | `simple-evals/sampler/chat_completion_sampler.py:83` | BadRequestError 时返回 `response_text="No response (bad request)."` |
 | 4 | `ERROR_TEXT_AS_OUTPUT` | `simple-evals/mgsm_eval.py:170` | `except Exception: response_text = ""`；同一 `try` 里的 `actual_queried_prompt_messages`（`:168`）在异常路径上**未绑定**，`:177` 一读就 `UnboundLocalError`——这条路径的结局是整条 eval 崩，不是静默算低分 |
+| 5–20 | `DATAFRAME_ERROR_FOLDED` | `lm-evaluation-harness/lm_eval/tasks/{careqa,meddialog,mediqa_qa2019,medtext,meqsum,mimic_repsum,mts_dialog,olaph}/utils*.py` 各 2 条 | 每个模板的 `bleurt_scores` / `bert_scores` 在 `except` 里被赋成 `[np.NAN]`，随后 `np.mean(...)` 吃进去 —— 一个样本出错，整个任务分数变 NaN。详见 `reports/RULE-D-2026-11-14.md` |
 
 ## 发现 1+2 的代码对照
 

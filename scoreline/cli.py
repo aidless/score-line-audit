@@ -164,6 +164,22 @@ FIXTURES = {
                 out[k] = sum(scored) / len(scored) if scored else None
             return out
     ''',
+    "D_bad": '''
+        import numpy as np
+        def aggregate(results):
+            try:
+                scores = [model.score(r) for r in results]
+            except Exception as e:
+                print(e)
+                scores = [np.NAN]
+            return {"bleurt": np.mean(scores)}
+    ''',
+    "D_good": '''
+        import numpy as np
+        def aggregate(results):
+            scores = [model.score(r) for r in results if r.error is None]
+            return {"bleurt": np.mean(scores)}
+    ''',
 }
 
 CASES: List[Tuple[str, str, str, bool]] = [
@@ -178,6 +194,8 @@ CASES: List[Tuple[str, str, str, bool]] = [
     ("ERROR_TEXT_AS_OUTPUT", "C_bad_return", "except 里把错误文案当 response_text", True),
     ("ERROR_TEXT_AS_OUTPUT", "C_good", "错误单列 error 字段", False),
     ("ERROR_TEXT_AS_OUTPUT", "C_ingestion_not_scoring", "读文件占位文案，与评分无关", False),
+    ("DATAFRAME_ERROR_FOLDED", "D_bad", "except 里塞 NaN 占位值再求均值", True),
+    ("DATAFRAME_ERROR_FOLDED", "D_good", "推导式里按 error 过滤后再求均值", False),
 ]
 
 
@@ -337,6 +355,7 @@ MUTATIONS = {
     "disable_rule_A": ("ERROR_FOLDED_INTO_SCORE", "A_bad"),
     "disable_rule_B": ("DENOMINATOR_DRIFT", "B_bad"),
     "disable_rule_C": ("ERROR_TEXT_AS_OUTPUT", "C_bad_return"),
+    "disable_rule_D": ("DATAFRAME_ERROR_FOLDED", "D_bad"),
 }
 
 
@@ -354,8 +373,12 @@ def cmd_prove_red() -> int:
             mod._error_dict_sites = lambda tree: []
         elif name == "disable_rule_B":
             mod._global_denominator = lambda tree: None
-        else:  # disable_rule_C
+        elif name == "disable_rule_C":
             mod.rule_c_error_text_as_output = lambda tree, path: []
+        elif name == "disable_rule_D":
+            mod.rule_d_dataframe_error_folded = lambda tree, path: []
+        else:  # 新加变异却忘了写对应削弱手段时，必须炸出来而不是静默走 C 的分支
+            raise SystemExit(f"unknown mutation: {name}")
         # 在这个被削弱的环境里，坏例还报得出来吗？
         still_reports = any(f.rule == rule for f in mod.analyze_source(_src(fixture), "fixture.py"))
         turned_red = not still_reports

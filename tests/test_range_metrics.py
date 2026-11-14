@@ -67,13 +67,13 @@ D4_CASES = [
         False,
     ),
     (
-        "f1_list_known_miss",
+        "f1_list_now_kept",
         """
         def f(xs):
             f1_list = [x.f1 for x in xs]
             return sum(f1_list) / len(f1_list)
         """,
-        False,
+        True,
         False,
     ),
     (
@@ -89,14 +89,22 @@ D4_CASES = [
 ]
 
 
+# 2026-11-14 之前的那套词表。legacy 判据必须连词表一起退回，否则它测的只是
+# 「判据形状变了」，测不到「这一版相对历史版本到底放过了什么」。
+LEGACY_SCORE_TOKENS = ("reward", "score", "acc", "accuracy", "metric", "result_value")
+
+
 def _admits(tree: ast.AST, node: ast.AST, core: ast.AST, parents: dict, *, legacy: bool) -> bool:
-    """新判据 = 三处证据（分子名 / 函数名 / 赋值目标）；旧判据 = 只看分子名。"""
+    """新判据 = 三处证据（分子名 / 函数名 / 赋值目标）+ 现词表；
+    旧判据 = 只看分子名 + 历史词表。"""
     src_names = rules._identifiers(core) - {"results", "data", "rows"}
     if legacy:
         evidence = src_names | rules._identifiers(core)
+        tokens = LEGACY_SCORE_TOKENS
     else:
         evidence = rules._names_that_are_scores(node, core, src_names, parents)
-    return rules._touches(evidence, rules.SCORE_TOKENS)
+        tokens = rules.SCORE_TOKENS
+    return rules._touches(evidence, tokens)
 
 
 def _classify(source: str) -> tuple[bool, bool]:
@@ -139,24 +147,29 @@ def test_mutation_legacy_rule_turns_the_kept_cases_red(monkeypatch: pytest.Monke
     assert _classify(source)[0] is False, f"{name} 在旧判据下仍被保留，反证失效"
 
 
-def test_mutation_adding_f1_token_would_end_the_known_miss(monkeypatch: pytest.MonkeyPatch) -> None:
-    """反证 2：给 SCORE_TOKENS 补上 `f1`，`f1_list` 就不再被放过。
+def test_mutation_removing_f1_token_brings_the_skip_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """反证 2：把 `f1` 从词表里拿掉，`f1_list` 立刻重新被放过。
 
-    证明 f1 那条漏报确实是**词表**造成的，而不是别的原因（比如作用域、守卫）——
-    否则「加词表会修好它」这个说法就没有证据。
+    这条证明「f1 现在被认」确实是**词表**的功劳，而不是别的路径（作用域、守卫、
+    函数名回退）把它兜住了 —— 否则词表这件事就是装饰。
     """
-    source = next(c[1] for c in D4_CASES if c[0] == "f1_list_known_miss")
-    assert _classify(source)[0] is False
-    monkeypatch.setattr(rules, "SCORE_TOKENS", rules.SCORE_TOKENS + ("f1",))
-    assert _classify(source)[0] is True, "补上 f1 词表后仍被放过，说明漏报另有原因"
+    source = next(c[1] for c in D4_CASES if c[0] == "f1_list_now_kept")
+    assert _classify(source)[0] is True
+    monkeypatch.setattr(
+        rules, "SCORE_TOKENS", tuple(t for t in rules.SCORE_TOKENS if t != "f1")
+    )
+    assert _classify(source)[0] is False, "去掉 f1 词表后仍被保留，说明「词表起作用」另有原因"
 
 
 @pytest.mark.skipif(not CORPUS.exists(), reason=f"语料不存在：{CORPUS}（只在本地跑）")
 def test_corpus_skip_rate_is_pinned() -> None:
-    """全语料聚合点 66 个、按 D4 跳过 32 个；旧判据跳过 40 个。
+    """全语料聚合点 66 个、按 D4 跳过 26 个；旧判据（旧词表+旧形状）跳过 40 个。
 
     数字变了不一定是坏事（加词表、换语料、改判据都会变），但必须有人**看见**它变了，
     所以这里钉死精确值 —— 改判据时这条会红，逼着同步改 README 与审计报告的口径。
+
+    **这个数不是漏报率**：26 个被跳过的聚合点里，绝大多数所在文件根本没有 error 通道
+    （A 类规则整段不适用）。真正的漏报要看下面的域内统计。
     """
     agg = skipped_new = skipped_legacy = 0
     for path in sorted(p for p in CORPUS.rglob("*.py") if ".git" not in p.parts):
@@ -177,21 +190,25 @@ def test_corpus_skip_rate_is_pinned() -> None:
             if not _admits(tree, node, core, parents, legacy=True):
                 skipped_legacy += 1
 
-    assert (agg, skipped_new, skipped_legacy) == (66, 32, 40)
+    # 40 与 AUDIT-2026-11-12 §2 D4 记录的旧读数逐字一致 —— legacy 判据真的复刻了历史版本。
+    assert (agg, skipped_new, skipped_legacy) == (66, 26, 40)
 
 
 @pytest.mark.skipif(not CORPUS.exists(), reason=f"语料不存在：{CORPUS}（只在本地跑）")
-def test_known_miss_f1_is_still_missed() -> None:
-    """`f1_list` 的平均被放过 —— 记录在案的真漏报。
+def test_skip_rate_within_rule_a_domain_is_zero() -> None:
+    """A 类真正适用的地方（文件里确实有 error 通道）没有被名字判据漏掉。
 
-    哪天 SCORE_TOKENS 收了 `f1`，这条会红：那时要把 README「射程」段与
-    AUDIT-2026-11-12 §2 D4 的漏报清单一起改掉，而不是让文档停在旧口径上。
+    这是把「跳过率」和「漏报率」分开之后的关键读数：全语料 66 个聚合点里只有 **1 个**
+    落在 A 类适用域内，而那 1 个被保留了。所以 26/66 这个数字不能当「判据太窄」讲。
     """
-    missed = []
-    for path in sorted(CORPUS.rglob("utils.py")):
-        if ".git" in path.parts or "afriqa" not in str(path):
+    points = kept = 0
+    for path in sorted(p for p in CORPUS.rglob("*.py") if ".git" not in p.parts):
+        try:
+            tree = ast.parse(path.read_text(errors="ignore"))
+        except SyntaxError:
             continue
-        tree = ast.parse(path.read_text(errors="ignore"))
+        if not rules._error_dict_sites(tree):
+            continue
         parents = rules._parents(tree)
         for node in ast.walk(tree):
             core = rules._average_core(node)
@@ -199,7 +216,30 @@ def test_known_miss_f1_is_still_missed() -> None:
                 continue
             if rules._is_exclusion_guard(node, rules._value_keys(core)):
                 continue
-            if not _admits(tree, node, core, parents, legacy=False):
-                missed.append((path.as_posix(), node.lineno, sorted(rules._identifiers(core))))
-    assert missed, "afriqa 的 f1 聚合不再被放过 —— 口径变了，去改文档"
-    assert any("f1" in " ".join(names) for _, _, names in missed)
+            points += 1
+            if _admits(tree, node, core, parents, legacy=False):
+                kept += 1
+    assert (points, kept) == (1, 1)
+
+
+@pytest.mark.skipif(not CORPUS.exists(), reason=f"语料不存在：{CORPUS}（只在本地跑）")
+def test_afriqa_f1_is_admitted_now_but_not_reported() -> None:
+    """afriqa 的 `f1_list` 平均：名字判据现在认它了，但整个文件仍不该被报。
+
+    这条把两个不同的问题分开：
+      - 名字认不认（D4）——现在认，见 `f1_list_now_kept`；
+      - 该不该报（A 类适用域）——不该，因为 `utils.py` 里没有任何 error 通道，
+        没有「错误被折叠进分数」这回事。
+
+    上一版把它记成「真漏报」，是把「被 D4 跳过」当成了「漏掉一个缺陷」。
+    分母选错就会得出这个结论，所以这条断言现在固定住正确读法。
+    """
+    path = next(
+        p
+        for p in sorted(CORPUS.rglob("utils.py"))
+        if ".git" not in p.parts and "afriqa/prompt_1" in str(p)
+    )
+    source = path.read_text(errors="ignore")
+    tree = ast.parse(source)
+    assert not rules._error_dict_sites(tree), "afriqa 里出现了 error 通道，这条断言的读法要重审"
+    assert not [f for f in rules.analyze_source(source, str(path)) if f.rule == "ERROR_FOLDED_INTO_SCORE"]

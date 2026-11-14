@@ -35,7 +35,22 @@ from dataclasses import dataclass, field
 from typing import Iterable, List, Optional, Set
 
 ERROR_TOKENS = ("error", "exception", "traceback", "failed_reason", "is_error", "timeout")
-SCORE_TOKENS = ("reward", "score", "acc", "accuracy", "metric", "result_value")
+# 分数名 token。匹配方式是子串（`t in name.lower()`），所以短的通用缩写不能收：
+# `em` 会命中 item / problem / system，`wer` 会命中 answer —— 这两个裸词刻意不收，
+# 要写就写 `em_score` / `wer_score`（那样靠 `score` 就够了）。
+# `tests/test_score_tokens.py` 两个方向都钉住了：该认的要认，该沉默的要沉默。
+SCORE_TOKENS = (
+    "reward",
+    "score",
+    "acc",
+    "accuracy",
+    "metric",
+    "result_value",
+    "f1",
+    "bleu",
+    "rouge",
+    "exact_match",
+)
 
 # 规则清单与对外元数据：顺序即 SARIF 里 rules[] 的顺序（ruleIndex 就是它的下标）。
 # level 是我自己的判断，不是业界规定：A 类直接把基础设施故障算成模型答错、
@@ -44,6 +59,7 @@ RULE_IDS = (
     "ERROR_FOLDED_INTO_SCORE",
     "DENOMINATOR_DRIFT",
     "ERROR_TEXT_AS_OUTPUT",
+    "DATAFRAME_ERROR_FOLDED",
 )
 
 RULE_META = {
@@ -61,6 +77,13 @@ RULE_META = {
         "name": "ErrorTextAsOutput",
         "level": "warning",
         "shortDescription": "except 里把错误文案当模型输出返回，与真的答错不可区分",
+    },
+    "DATAFRAME_ERROR_FOLDED": {
+        "name": "DataframeErrorFolded",
+        "level": "error",
+        "shortDescription": (
+            "DataFrame/Series 聚合前没有排除错误样本：异常分支塞入的占位值会被当成一个正常样本计入均值"
+        ),
     },
 }
 
@@ -646,12 +669,251 @@ def rule_c_error_text_as_output(tree: ast.AST, path: str) -> List[Finding]:
 
 # --------------------------------------------------------------------- 入口
 
+# --------------------------------------------------------------- rule D
+
+# 聚合方法：只收「把一组值压成一个数」的，且必须能表达「平均值」语义。
+# 刻意不收 `.sum()`：`df['num_samples'].sum()` 是计数（toksuite 真有这一行），
+# 收进来会立刻多出一条假阳，而 sum 形态的分数聚合已由 A 规则覆盖。
+_AGG_METHODS = ("mean", "median")
+_AGG_FUNCS = ("mean", "nanmean")
+_REDUCER_MODULES = ("np", "numpy", "statistics", "st")
+# 排除痕迹：这些调用一旦出现在聚合的接收者链上，说明作者已经处理过脏行。
+_EXCLUSION_ATTRS = ("query", "dropna", "notna", "isna", "drop_duplicates")
+_ERROR_WORDS = ("error", "exception", "traceback", "infra")
+
+
+def _has_error_channel(tree: ast.AST) -> bool:
+    """文件里是否存在某种「错误」的表达。
+
+    没有 error 通道的文件，错误不可能被折叠进分数 —— 规则 D 整段不适用。
+    这是防假阳的第一道闸：lm-eval 的 toksuite 里 `df.mean(axis=1)` 密集出现，
+    但它们所在文件里根本没有 error 概念。
+    """
+    if _error_dict_sites(tree):
+        return True
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            low = node.value.lower()
+            if any(w in low for w in _ERROR_WORDS):
+                return True
+    return False
+
+
+def _is_agg_call(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    fn = node.func
+    if isinstance(fn, ast.Attribute):
+        if fn.attr in _AGG_METHODS:
+            return True
+        if fn.attr in ("agg", "aggregate") and node.args:
+            first = node.args[0]
+            return (
+                isinstance(first, ast.Constant)
+                and isinstance(first.value, str)
+                and "mean" in first.value
+            )
+        return False
+    if isinstance(fn, ast.Name) and fn.id in _AGG_FUNCS:
+        return True
+    if isinstance(fn, ast.Attribute) and fn.attr in _AGG_FUNCS:
+        return isinstance(fn.value, ast.Name) and fn.value.id in _REDUCER_MODULES
+    return False
+
+
+def _agg_receiver(node: ast.Call) -> Optional[ast.AST]:
+    """聚合作用在谁身上：`df.mean()` 取 `df`，`np.mean(x)` 取 `x`。
+
+    区别很重要：`np.mean` 的 `fn.value` 是模块名 `np`，把它当接收者会
+    让名字判据永远看不到 `reward`，numpy 形态就永远漏报。
+    """
+    fn = node.func
+    if isinstance(fn, ast.Attribute):
+        base = fn.value
+        if isinstance(base, ast.Name) and base.id in _REDUCER_MODULES and node.args:
+            return node.args[0]
+        if isinstance(base, ast.Attribute) and isinstance(base.value, ast.Name):
+            if base.value.id in _REDUCER_MODULES and node.args:
+                return node.args[0]
+        return base
+    return node.args[0] if node.args else None
+
+
+def _mentions_exclusion(expr: ast.AST) -> bool:
+    for node in ast.walk(expr):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            attr = node.func.attr
+            if attr in _EXCLUSION_ATTRS:
+                return True
+            # `.drop(...)` 常用来删列（`drop(columns=[...])`），只有实参里
+            # 出现 error 字样时才算排除错误行。
+            if attr == "drop" and any(
+                isinstance(a, ast.Constant) and isinstance(a.value, str)
+                and any(w in a.value.lower() for w in _ERROR_WORDS)
+                for a in node.args
+            ):
+                return True
+        # 布尔索引 df[mask] / df[df.error.isna()]：下标不是常量就是过滤
+        if isinstance(node, ast.Subscript) and not isinstance(node.slice, ast.Constant):
+            return True
+        # `[x.score for x in xs if x.error is None]`：推导式里的错误条件
+        if isinstance(node, ast.comprehension) and node.ifs:
+            for cond in node.ifs:
+                if _is_error_condition(cond):
+                    return True
+    return False
+
+
+def _is_error_condition(cond: ast.AST) -> bool:
+    """一个布尔条件是不是在筛错误样本。"""
+    for node in ast.walk(cond):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if any(w in node.value.lower() for w in _ERROR_WORDS):
+                return True
+        if isinstance(node, ast.Attribute) and node.attr.lower() in (
+            "error",
+            "errors",
+            "is_error",
+            "exception",
+        ):
+            return True
+    return _compares_to_none(cond)
+
+
+def _has_exclusion_chain(node: ast.Call, parents: dict) -> bool:
+    """聚合的接收者链上，本函数内有没有排除错误行的痕迹。
+
+    只看同一个函数作用域（`_enclosing_function`）—— 别的函数过滤过，
+    不代表这次聚合过滤了。这条纪律与 A 规则的 `_definitions_of` 同源。
+    """
+    recv = _agg_receiver(node)
+    if recv is None:
+        return False
+    scope = _enclosing_function(node, parents) or node
+    seen: Set[str] = set()
+
+    def walk_expr(expr: ast.AST, depth: int) -> bool:
+        if expr is None or depth <= 0:
+            return False
+        if _mentions_exclusion(expr):
+            return True
+        # 接收者常是 `ok["reward"]` 这种下标：过滤写在 `ok` 的赋值上，
+        # 所以要顺着表达式里出现的每个 Name 追它的来源，不能只看顶层是不是 Name。
+        for sub in ast.walk(expr):
+            if not isinstance(sub, ast.Name) or sub.id in seen:
+                continue
+            seen.add(sub.id)
+            for stmt in ast.walk(scope):
+                if not isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                    continue
+                targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                if not any(isinstance(t, ast.Name) and t.id == sub.id for t in targets):
+                    continue
+                if walk_expr(stmt.value, depth - 1):
+                    return True
+        return False
+
+    return walk_expr(recv, 4)
+
+
+def _agg_names(expr: ast.AST) -> Set[str]:
+    """接收者身上能当证据的名字：变量/属性 + 字符串下标（列名）。"""
+    names = set(_identifiers(expr))
+    for node in ast.walk(expr):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            names.add(node.value)
+    return names
+
+
+
+def _except_fed_lines(expr: ast.AST, scope: ast.AST) -> List[int]:
+    """聚合输入在哪些 except 分支里被赋过值。
+
+    这是比「没有过滤」更硬的证据：错误路径显式往聚合输入里塞占位值
+    （`[np.NAN]`、`0`、空列表），说明作者知道会出错，却让错误变成了一个样本。
+    """
+    names = {n.id for n in ast.walk(expr) if isinstance(n, ast.Name)}
+    lines: List[int] = []
+    for handler in ast.walk(scope):
+        if not isinstance(handler, ast.ExceptHandler):
+            continue
+        for stmt in ast.walk(handler):
+            if not isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                continue
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            if any(isinstance(t, ast.Name) and t.id in names for t in targets):
+                lines.append(stmt.lineno)
+    return sorted(set(lines))
+
+
+def _scope_has_error_words(scope: ast.AST) -> bool:
+    """同一函数作用域里有没有 error 字样（列名/字典键/日志文案）。
+
+    为什么按作用域而不是按文件：文件级的「有线」判据会把纯数学工具函数
+    （`lm_eval/api/metrics.py` 的 `exact_match`）也拉进射程，它同文件的别处
+    有 except，于是 `np.mean(score_list)` 被误报成错误折叠。
+    """
+    for node in ast.walk(scope):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if any(w in node.value.lower() for w in _ERROR_WORDS):
+                return True
+    return False
+
+def rule_d_dataframe_error_folded(tree: ast.AST, path: str) -> List[Finding]:
+    """规则 D：DataFrame/Series 聚合前没有排除错误行。
+
+    与 A 的区别（决定了为什么它是独立规则而不是 A 的扩展）：A 的证据链是
+    `sum(x) / len(y)` 两个显式节点；D 的分子分母藏在库内部，唯一可见的证据是
+    「接收者链上有没有过滤」和「被聚合的东西名字像不像分数」。
+    """
+    parents = _parents(tree)
+    findings: List[Finding] = []
+    for node in ast.walk(tree):
+        if not _is_agg_call(node):
+            continue
+        recv = _agg_receiver(node)
+        if recv is None:
+            continue
+        if not _touches(_agg_names(recv), SCORE_TOKENS):
+            continue
+        if _has_exclusion_chain(node, parents):
+            continue
+        scope = _enclosing_function(node, parents) or tree
+        except_lines = _except_fed_lines(recv, scope)
+        # 两条独立证据，任一成立才报：
+        #   强 —— 异常分支真的在给聚合输入赋值（`except: scores = [np.NAN]`）；
+        #   弱 —— 同一函数里出现了 error 字样，说明这份数据本来就带错误字段。
+        # 都没有就不适用：纯数学工具函数里求均值不是在折叠错误。
+        if not except_lines and not _scope_has_error_words(scope):
+            continue
+        evidence = [f"aggregation: {_fmt(node)[:160]}"]
+        if except_lines:
+            evidence.append(
+                "error_branch_feeds_input_at_line(s): "
+                + ", ".join(str(n) for n in except_lines)
+            )
+        findings.append(
+            Finding(
+                rule="DATAFRAME_ERROR_FOLDED",
+                path=path,
+                line=node.lineno,
+                message=(
+                    "DataFrame/Series 聚合的输入没有排除错误样本："
+                    "异常分支若给出占位值（0 或 NaN），会被当成一个正常样本计入均值"
+                ),
+                evidence=evidence,
+            )
+        )
+    return findings
+
+
 def analyze_source(source: str, path: str = "<string>") -> List[Finding]:
     tree = ast.parse(source, filename=path)
     findings = (
         rule_a_error_folded(tree, path)
         + rule_b_denominator_drift(tree, path)
         + rule_c_error_text_as_output(tree, path)
+        + rule_d_dataframe_error_folded(tree, path)
     )
     findings.sort(key=lambda f: (f.line, f.rule))
     return findings

@@ -2,19 +2,20 @@
 
 **问题**：一个评测仓库报出的那个分数，是算出来的，还是被污染的？
 
-本工具只看**聚合代码怎么搬数据**，不看模型本身。它打三类缺陷，每条都给出
+本工具只看**聚合代码怎么搬数据**，不看模型本身。它打四类缺陷，每条都给出
 `path:line`、能复跑的合成算例，以及一句「这会让分数往哪个方向偏」。
 
 > 它不是「我帮你判断你的数字对不对」——那需要你的运行日志。
 > 它只指出**算分那一行丢掉了一份你已经记录下来的信息**。后者可被静态验证，前者不能。
 
-## 三条规则
+## 四条规则
 
 | 规则 | 判什么 | 偏差方向 |
 |---|---|---|
 | `ERROR_FOLDED_INTO_SCORE` | 结果记录里有 error/traceback 字段，但算分表达式只读数值分、分子来源链上没有排除守卫 | 基础设施故障被计成**能力不足**（分数偏低） |
 | `DENOMINATOR_DRIFT` | `pass^k` 用「全局最大 trial 数」当每任务分母 | 行数不齐时（异常、断点续跑、任务被跳过）**系统性压低**；k 超过某任务次数时折成 0 而不是「不可算」 |
 | `ERROR_TEXT_AS_OUTPUT` | `except` 分支把错误文案（或空串/占位）塞进 `response_text`/`output`/`prediction` 等模型输出字段 | 下游把这段文案当作模型答错，与真答错**不可区分** |
+| `DATAFRAME_ERROR_FOLDED` | `np.mean(...)` / `.mean()` / `.median()` 的输入在 `except` 分支里被赋过占位值（`[np.NAN]`、`0`、空列表），或该函数根本没排除错误样本 | 一个故障样本被当成**一个正常样本**计入均值；给 NaN 时整任务分数变 NaN |
 
 ## 用法
 
@@ -53,12 +54,15 @@ PASS  DENOMINATOR_DRIFT        B_good                   expected=silent  got=sil
 PASS  ERROR_TEXT_AS_OUTPUT     C_bad_return             expected=hit     got=hit
 PASS  ERROR_TEXT_AS_OUTPUT     C_good                   expected=silent  got=silent
 PASS  ERROR_TEXT_AS_OUTPUT     C_ingestion_not_scoring expected=silent  got=silent
-SELFTEST PASS (10 cases)
+PASS  DATAFRAME_ERROR_FOLDED   D_bad                    expected=hit     got=hit
+PASS  DATAFRAME_ERROR_FOLDED   D_good                   expected=silent  got=silent
+SELFTEST PASS (12 cases)
 
 $ python3 -m scoreline prove-red
 MUTATION disable_rule_A: turned_red=True
 MUTATION disable_rule_B: turned_red=True
 MUTATION disable_rule_C: turned_red=True
+MUTATION disable_rule_D: turned_red=True
 PROVE-RED PASS
 ```
 
@@ -188,34 +192,60 @@ for r in results:
 
 「这是不是分数聚合」有三处独立证据，命中任一处即判：分子名含分数词、所在函数名含
 分数词、聚合结果赋给的名字含分数词。用全语料 1059 个 `.py` 实测，这条判据放过
-**32/66** 个 `sum/len` 聚合点（改之前是 40/66）；剩下的多标签投票/计数量，不是分数。
+**26/66** 个 `sum/len` 聚合点（改之前是 40/66）；剩下的多标签投票/计数量，不是分数。
 
-**这组数字现在有断言锁**（`tests/test_range_metrics.py`）：66 / 32 / 40 三个数写死，
+**这个 26 不是漏报率**：被跳过的聚合点里，绝大多数所在文件连错误通道都没有，
+A 规则本来就不该管它。只看 A 类真正适用的文件（含 error dict），106 个语料文件里
+聚合点只有 **1** 个、跳过 **0** 个 —— 名字判据在实际生效的范围内没有漏。
+
+**这组数字现在有断言锁**（`tests/test_range_metrics.py`）：66 / 26 / 40 三个数写死，
 改判据或换语料会让测试变红，逼着同步改这里和审计报告的口径 —— 一次性读数留在文档里
-会腐化，变成「我记得当时测过」。同一个文件还钉了两条**已知漏报**：
+会腐化，变成「我记得当时测过」。同一个文件还钉死了两条**曾经记错的账**（现在都纠正了）：
 
-- `f1_list`（`lm-evaluation-harness/.../afriqa/utils.py`）、`bleu`/`rouge` 这类指标名的
-  平均会被放过，因为 `SCORE_TOKENS` 里没有这些词。加词表能修，但会同时放大
-  `sum(lengths)/len(lengths)` 这类普通均值的假阳，代价不对称，先记账不动。
+- `f1_list`（`lm-evaluation-harness/.../afriqa/prompt_1/utils.py:53`）曾被记成「已知漏报」。
+  `f1` 进词表后它确实被认了，但那个文件 `_error_dict_sites` 为空 —— **它本来就不该报**。
+  「被名字判据跳过」不等于「漏掉一个缺陷」，分母选错就会得出相反结论。现在这条测试
+  同时断言两件事：名字认得出、文件仍保持沉默。
 - `sum(vals)/len(vals)` 既无分数名、函数名也不像、赋值目标也没有 —— 三处证据全缺席时
   保持沉默。这是保守的代价，不是可以靠调宽修掉的东西。
 
 反证也在这个文件里：把判据退回「只看分子名」，`function_name_kept` / `assignment_target_kept`
-两例立刻翻成跳过；给词表补上 `f1`，`f1_list` 立刻不再被放过。两条都用 `monkeypatch`
+两例立刻翻成跳过；把 `f1` 从词表里拿掉，`f1_list` 立刻重新被放过。两条都用 `monkeypatch`
 真改生产代码后跑，不是靠读代码推断。
+
+### 规则 D 的射程与假阳边界
+
+规则 D 不是「看见 `.mean()` 就报」。它要求**两条独立证据之一**：
+
+1. **强证据**：聚合的输入变量在某个 `except` 分支里被赋值过（`except: scores = [np.NAN]`）。
+   这种写法说明作者知道会出错，却让错误变成了一个样本。报告里会给出
+   `error_branch_feeds_input_at_line(s): <行号>`，可以直接跳过去看。
+2. **弱证据**：同一个函数作用域里出现 `error` 字样（列名、字典键、日志文案），
+   说明这份数据本来就带错误字段，而聚合前没有排除。
+
+两条都不成立就不报。这条限制是被真语料逼出来的：放宽到「文件里有 `except` 就算」
+时，`lm_eval/api/metrics.py:266` 的 `np.mean(score_list)`（纯 exact_match 工具函数）
+和 `cnn_dailymail/utils.py:120` 的 `F1.mean()`（BERTScore 张量均值）立刻被误报。
+
+**语料上的实测**：1059 个文件里规则 D 命中 **16** 条，全部带强证据，且全是同一个形态 ——
+`lm-evaluation-harness` 的 8 个摘要类任务模板（careqa / meddialog / mediqa_qa2019 /
+medtext / meqsum / mimic_repsum / mts_dialog / olaph），每个的 `bleurt_scores` 与
+`bert_scores` 在异常时被赋成 `[np.NAN]`，随后 `np.mean(...)` 直接吃进去。
+`np.mean([0.5, np.nan])` 是 `nan`，所以后果不是「偏低」而是**整个任务分数变 NaN**。
 
 ## 它做不到什么
 
 - 只看静态语法，不执行、不读运行结果。
 - 判不了「某条错误文案在这个模型上到底触发了几次」——那要看日志。
 - `ERROR_TEXT_AS_OUTPUT` 的赋值形态是弱信号（裸变量名），因此加了「所在函数必须涉及评分/解码」的场景约束；`return` 形态是强信号（输出字段名），不加这个约束。
-- 只认 `sum(x)/len(x)` 与 `comb(c,k)/comb(n,k)`；`np.mean` / pandas 聚合扫不到（未实现，不是已排除）。
+- 只认 `sum(x)/len(x)`、`comb(c,k)/comb(n,k)`，以及**带错误证据**的 `.mean()`/`.median()`/`np.mean(...)` 聚合。
+  pandas 的 `.agg("mean")`、`.apply(lambda ...: ...)` 内部的算术、`groupby(...).sum()` 的分母语义都不认。
 - 不判「这个缺陷让某个已发布数字错了几分」——那要跑它的代码或读它的日志。
   `reports/REPRO-OFFLINE.md` 只对 tau-bench 的 `display_metrics` 做了这一步，其它仓库没做。
 - 目前只支持 Python。
 - SARIF 里**不写** `fixes` 与 `codeFlows`：本工具没有自动修复、也没有数据流引擎，写出来是编的。
   `level` 只有一轴（`error`/`warning`），没有 bandit 那种 `severity × confidence` 双轴——
-  三条规则撑不起双轴，硬做就是假精度。
+  四条规则撑不起双轴，硬做就是假精度。
 
 ## 两把「仓库尺」不是同一把
 
