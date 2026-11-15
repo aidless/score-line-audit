@@ -297,3 +297,14 @@ semgrep precision: 17/57 = 29.8%
 
 重复 trial 是可达的：`run.py:59-61` 直接用 `config.task_ids` 不去重，
 `tau_bench/types.py:84` 是用户可传的 `List[int]`。
+
+## 语料是可选的
+
+`tests/` 里依赖语料的那几条断言默认找 `~/eval-audit-corpus`，可用 `SCORELINE_CORPUS`
+指向别处；找不到语料时它们**自动 skip**，其余断言照跑。所以在没有语料的机器上
+`pytest -q` 是「大部分通过 + 几条 skipped」，不是失败 —— 那些 skip 说明的是
+「这台机器上没东西可量」，不是「工具坏了」。
+
+## 许可
+
+MIT，见 [LICENSE](LICENSE)。

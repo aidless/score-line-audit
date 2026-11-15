@@ -16,6 +16,7 @@ metric/result_value，所以 `f1_list`、`bleu`、`rouge` 这类指标名的平�
 from __future__ import annotations
 
 import ast
+import os
 import pathlib
 import textwrap
 
@@ -23,7 +24,11 @@ import pytest
 
 from scoreline import rules
 
-CORPUS = pathlib.Path("/home/liuzewen/eval-audit-corpus")
+# 语料是可选输入：默认 ~/eval-audit-corpus，可用 SCORELINE_CORPUS 指向别处。
+# 没有语料的机器上，依赖它的几条断言自动 skip（见下方 skipif），其余照跑。
+CORPUS = pathlib.Path(
+    os.environ.get("SCORELINE_CORPUS", "~/eval-audit-corpus")
+).expanduser()
 
 # 每例：(用例名, 源码, 新判据是否把它当分数聚合, 旧判据是否把它当分数聚合)
 # 「新/旧」两列必须不同才有反证价值 —— 相同的那几行记录的是「放宽没影响到这里」。
