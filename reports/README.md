@@ -60,21 +60,39 @@ for k in range(1, num_trials + 1):
 `SWE-bench/swebench/inference/make_datasets/utils.py:289` 的
 `content = "[BINARY DATA FILE]"` 是**读文件**的占位，与评分无关。
 修法：把 `content`/`answer`/`text` 从「模型输出字段」里移出，并给赋值形态加
-「所在函数必须涉及评分/解码」的场景约束。修后全语料 **4 条**，这条假阳性消失，
+「所在函数必须涉及评分/解码」的场景约束。修后全语料 **4 条**（当时的读数；加规则 D 之后是 20 条），这条假阳性消失，
 并固化成 `selftest` 的 `C_ingestion_not_scoring` 用例。
 
 ## 覆盖率与漏报（如实）
 
-- 扫了 1059 个 `.py`，4 条发现。**这 4 条都被人眼在源码里核对过上下文。**
-- **没有做的**：lm-evaluation-harness 里的错误处理我没能给出可判的实例（它的
-  `is_error` 用于答案解析而非运行失败），因此本报告不声称它有问题。
-- 漏报风险：只认 `sum(x)/len(x)` 与 `comb(c,k)/comb(n,k)` 两种聚合形态；
-  numpy/pandas 的 `mean()`/`groupby` 聚合目前**扫不到**（未实现，不是已排除）。
+- 扫了 1059 个 `.py`，**20 条发现**（`ERROR_FOLDED_INTO_SCORE` 1 / `DENOMINATOR_DRIFT` 1 /
+  `ERROR_TEXT_AS_OUTPUT` 2 / `DATAFRAME_ERROR_FOLDED` 16）。**这 20 条都被人眼在源码里核对过上下文。**
+- **没有做的**：lm-evaluation-harness 里的错误处理在规则 D 之前没能给出可判的实例
+  （它的 `is_error` 用于答案解析而非运行失败）。规则 D 之后有可判实例了，就是上面第 5–20 条
+  ——但那是**新判据**找到的，不是旧结论改口。
+- 未报点的分档：`reports/UNREPORTED-2026-11-14.md` 把 110 个未报聚合点逐档分过，只有
+  「无错误通道」两个桶，**没有疑似漏报桶**。边界写在那份报告里。
+- 漏报风险：`sum(x)/len(x)`、`comb(c,k)/comb(n,k)`、以及**带错误证据**的
+  `.mean()`/`.median()`/`np.mean(...)`。仍不认：`.agg("mean")`、`.apply(lambda ...)` 内部的算术、
+  `groupby(...).sum()` 的分母语义。
 - 守卫只在**单个函数作用域内**做数据流（AUDIT-2026-11-12 修法之一）。跨函数传分数的
   写法会漏报；全语料实测「跨函数共用同名分数变量」当前 0 例，所以本次结论不受影响，
   但换仓库会咬。
-- 「这是不是分数聚合」的判据放过 32/66 个 `sum/len` 聚合点（改之前 40/66），
-  漏掉的多是多标签投票与计数，不是分数；这条比例随语料变，不是常数。
-  66/32/40 三个数现在被 `tests/test_range_metrics.py` 钉死（改判据会红）；
-  同文件还记了两条**已知真漏**：`f1_list`/`bleu`/`rouge` 这类指标名不在 `SCORE_TOKENS`
-  里，以及三处证据全缺席的裸 `sum(vals)/len(vals)`。
+- 「这是不是分数聚合」的判据放过 26/66 个 `sum/len` 聚合点（两次放宽之前是 40/66）。
+  这个比例**不是漏报率**：A 类规则只对「文件里有 error 通道」的代码适用，而在那个适用范围里
+  聚合点只有 1 个、跳过 0 个（`tests/test_range_metrics.py` 的
+  `test_skip_rate_within_rule_a_domain_is_zero` 钉着 `(1, 1)`）。
+  66/26/40 三个数被同文件钉死；同文件还记了一条**已知真漏**：三处证据全缺席的裸
+  `sum(vals)/len(vals)`（没有 error 通道、名字里也没有分数词）。
+
+## 外部标尺校准
+
+`reports/EXTERNAL-CALIBRATION.md` 三把尺子，各自撑的是不同层：
+
+| 标尺 | 给的是 | 撑到哪 |
+|---|---|---|
+| MLPerf Inference Rules | 「跑通 ≠ 有效」是个正式类别（`INVALID` / `Replicability is mandatory`） | 概念层；判据完全不同，不能用来论证某条规则对 |
+| BetterBench（Stanford，25 个 benchmark） | 评测本身要被评；指标要有上下界、分数要能被正确解读 | 问题层；它判文档写没写，本工具判代码做没做 |
+| Semgrep 1.185.0（实测对照） | 语料上 57 条 / 20 条 / 交集 17 / 精确率 29.8% | 工具层；它表达形态，本工具表达证据 |
+
+复算：`python3 experiments/semgrep_comparison.py --semgrep-json experiments/semgrep-comparison/corpus-semgrep.json`。

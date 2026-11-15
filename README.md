@@ -246,6 +246,32 @@ medtext / meqsum / mimic_repsum / mts_dialog / olaph），每个的 `bleurt_scor
 `bert_scores` 在异常时被赋成 `[np.NAN]`，随后 `np.mean(...)` 直接吃进去。
 `np.mean([0.5, np.nan])` 是 `nan`，所以后果不是「偏低」而是**整个任务分数变 NaN**。
 
+## 与现成工具的关系（和 semgrep 的实测对照）
+
+结论先说：**semgrep 表达得了形态，表达不了证据。** 完整依据在 `reports/EXTERNAL-CALIBRATION.md`，
+可复算脚本是 `experiments/semgrep_comparison.py`，受试规则在 `experiments/semgrep-comparison/best.yml`
+（形状枚举 + `pattern-not-inside` 排守卫，取一个熟练用户能到的上限）。
+
+12 个 selftest 夹具上：召回 4/4（A/C/D 该报的都报了），精确 4/8。
+假阳的四种成因各不相同——「守卫走两跳」「两个函数各有同名变量」「文件里根本没有 error 通道」「not-inside 没生效」。
+
+1059 个真实文件上：
+
+```
+semgrep 57 条 / scoreline 20 条 / 交集 17 / semgrep 独有 40 / scoreline 独有 3
+semgrep precision: 17/57 = 29.8%
+```
+
+- semgrep 独有的 40 条，所在文件**全部**没有 error 通道（逐文件用 `_error_dict_sites` 复算）：
+  它知道「这里有 `sum(x)/len(x)` 或 `np.mean(...)`」，不知道这个仓库的分数是从哪来的。
+- `ERROR_TEXT_AS_OUTPUT` 那一格交集是 **0**：semgrep 报的三个位置全在 `try:` 体内，scoreline 报的两处
+  全在 `except` 的赋值/返回行。同一句意图，一个说的是「这一大块里有字符串」，另一个说的是
+  「这一行把错误写成了输出」。
+
+所以分工是清楚的：锚定字符串/硬编码之类**固定语法模式**用 semgrep（更快、有社区规则、跨语言）；
+需要「前提成立吗」「守卫管的字段是不是被平均的那个」「中间变量隔了几跳」的时候，语法模式给不出答案。
+这个工具只做后者，不重写前者。
+
 ## 它做不到什么
 
 - 只看静态语法，不执行、不读运行结果。

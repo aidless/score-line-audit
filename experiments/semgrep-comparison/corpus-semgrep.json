@@ -1,0 +1,293 @@
+{
+ "tool": "semgrep",
+ "version": "1.185.0",
+ "rules": "experiments/semgrep-comparison/best.yml",
+ "corpus": "eval-audit-corpus",
+ "results": [
+  {
+   "check_id": "a-best",
+   "path": "lm-evaluation-harness/lm_eval/api/metrics.py",
+   "line": 36
+  },
+  {
+   "check_id": "a-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/acpbench/gen_2shot/acp_utils.py",
+   "line": 726
+  },
+  {
+   "check_id": "a-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/acpbench/gen_2shot_with_pddl/acp_utils.py",
+   "line": 726
+  },
+  {
+   "check_id": "a-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/basqueglue/utils.py",
+   "line": 79
+  },
+  {
+   "check_id": "a-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/darija_bench/darija_summarization/utils.py",
+   "line": 28
+  },
+  {
+   "check_id": "a-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/darija_bench/darija_translation/utils.py",
+   "line": 60
+  },
+  {
+   "check_id": "a-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/darija_bench/darija_transliteration/utils.py",
+   "line": 34
+  },
+  {
+   "check_id": "a-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/ifeval/multilingual/utils.py",
+   "line": 132
+  },
+  {
+   "check_id": "a-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/ifeval/utils.py",
+   "line": 133
+  },
+  {
+   "check_id": "a-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/leaderboard/ifeval/utils.py",
+   "line": 133
+  },
+  {
+   "check_id": "a-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/score/mmlu_pro/utils_mmlu_pro.py",
+   "line": 196
+  },
+  {
+   "check_id": "a-best",
+   "path": "simple-evals/healthbench_meta_eval.py",
+   "line": 62
+  },
+  {
+   "check_id": "a-best",
+   "path": "simple-evals/humaneval_eval.py",
+   "line": 90
+  },
+  {
+   "check_id": "a-best",
+   "path": "tau-bench/tau_bench/run.py",
+   "line": 186
+  },
+  {
+   "check_id": "c-best",
+   "path": "simple-evals/sampler/chat_completion_sampler.py",
+   "line": 65
+  },
+  {
+   "check_id": "c-best",
+   "path": "simple-evals/sampler/o_chat_completion_sampler.py",
+   "line": 52
+  },
+  {
+   "check_id": "c-best",
+   "path": "simple-evals/sampler/responses_sampler.py",
+   "line": 62
+  },
+  {
+   "check_id": "d-best",
+   "path": "SWE-bench/swebench/inference/make_datasets/eval_retrieval.py",
+   "line": 55
+  },
+  {
+   "check_id": "d-best",
+   "path": "SWE-bench/swebench/inference/make_datasets/eval_retrieval.py",
+   "line": 56
+  },
+  {
+   "check_id": "d-best",
+   "path": "SWE-bench/swebench/inference/make_datasets/eval_retrieval.py",
+   "line": 57
+  },
+  {
+   "check_id": "d-best",
+   "path": "llm-bulls-and-cows-benchmark/src/benchmark.py",
+   "line": 283
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/api/metrics.py",
+   "line": 163
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/api/metrics.py",
+   "line": 266
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/api/metrics.py",
+   "line": 437
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/careqa/utils_open.py",
+   "line": 58
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/careqa/utils_open.py",
+   "line": 59
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/cruxeval/utils.py",
+   "line": 287
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/drop/utils.py",
+   "line": 95
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/e2lmc/mmlu_early_training/custom_metrics.py",
+   "line": 10
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/e2lmc/mmlu_early_training/custom_metrics.py",
+   "line": 14
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/longbench/utils.py",
+   "line": 70
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/meddialog/utils.py",
+   "line": 60
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/meddialog/utils.py",
+   "line": 61
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/mediqa_qa2019/utils.py",
+   "line": 60
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/mediqa_qa2019/utils.py",
+   "line": 61
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/medtext/utils.py",
+   "line": 60
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/medtext/utils.py",
+   "line": 61
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/meqsum/utils.py",
+   "line": 85
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/meqsum/utils.py",
+   "line": 86
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/mimic_repsum/utils.py",
+   "line": 64
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/mimic_repsum/utils.py",
+   "line": 65
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/mts_dialog/utils.py",
+   "line": 60
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/mts_dialog/utils.py",
+   "line": 61
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/olaph/utils.py",
+   "line": 61
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/olaph/utils.py",
+   "line": 62
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/score/mmlu_pro/utils_mmlu_pro.py",
+   "line": 139
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/score/mmlu_pro/utils_mmlu_pro.py",
+   "line": 170
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/score/mmlu_pro/utils_mmlu_pro.py",
+   "line": 199
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/super_glue/cb/aggregate.py",
+   "line": 13
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/super_glue/multirc/t5_utils.py",
+   "line": 54
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/super_glue/record/t5_utils.py",
+   "line": 101
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/super_glue/record/t5_utils.py",
+   "line": 132
+  },
+  {
+   "check_id": "d-best",
+   "path": "lm-evaluation-harness/lm_eval/tasks/toksuite/utils.py",
+   "line": 388
+  },
+  {
+   "check_id": "d-best",
+   "path": "simple-evals/common.py",
+   "line": 166
+  },
+  {
+   "check_id": "d-best",
+   "path": "simple-evals/common.py",
+   "line": 177
+  },
+  {
+   "check_id": "d-best",
+   "path": "simple-evals/drop_eval.py",
+   "line": 170
+  },
+  {
+   "check_id": "d-best",
+   "path": "simple-evals/healthbench_eval.py",
+   "line": 228
+  }
+ ]
+}

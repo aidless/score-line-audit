@@ -1,0 +1,61 @@
+# 尽力版 semgrep 规则：用 semgrep 表达 scoreline 的三条规则。
+#
+# 这个文件的存在意义是「对照实验的受试方」，不是产品规则。它是按一个
+# 熟练 semgrep 用户的写法能到的上限：形状枚举 + pattern-not-inside 排除
+# 守卫，没有数据流、没有字段级绑定。
+#
+# 用法见同目录 ../semgrep_comparison.py。
+rules:
+  - id: a-best
+    languages: [python]
+    severity: WARNING
+    message: "A mean over rewards without an in-function error filter"
+    patterns:
+      - pattern: sum($XS) / len($XS)
+      # 守卫形态 1：推导式里带 if，结果直接赋给被平均的名字
+      - pattern-not-inside: |
+          def $F(...):
+              ...
+              $XS = [ $E for $E in $IT if $COND ]
+              ...
+      # 守卫形态 2：先建空列表再 append
+      - pattern-not-inside: |
+          def $F(...):
+              ...
+              $XS = []
+              ...
+      # 守卫形态 3：循环里 if ...: continue
+      - pattern-not-inside: |
+          def $F(...):
+              ...
+              for $R in $IT:
+                  ...
+                  if $COND:
+                      continue
+                  ...
+  - id: c-best
+    languages: [python]
+    severity: WARNING
+    message: "C error branch returns a normal-looking output"
+    patterns:
+      - pattern: |
+          try:
+              ...
+          except $EXC as $E:
+              ...
+              return $C(..., response_text=$S, ...)
+              ...
+      - metavariable-regex:
+          metavariable: $S
+          regex: '^"[^"]*"$'
+  - id: d-best
+    languages: [python]
+    severity: WARNING
+    message: "D numpy mean over scores"
+    patterns:
+      - pattern: np.mean($X)
+      - pattern-not-inside: |
+          def $F(...):
+              ...
+              $X = [ $E for $E in $IT if $COND ]
+              ...
