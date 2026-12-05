@@ -32,6 +32,8 @@ scoreline scan path/to/harness/
 ```bash
 python3 -m scoreline scan path/to/harness/          # 有发现 exit 1；干净 exit 0；路径不存在 exit 2
                                                     # 有文件解析不了 -> exit 3（结果不完整，不算干净）
+                                                    # 一个可分析的 Python 文件都没有 -> exit 3（EMPTY_CORPUS：
+                                                    #   目录指错不该让 CI 变绿；确实没东西可审时加 --allow-empty）
 python3 -m scoreline scan --format json  path/      # 机器可读（--json 是它的旧写法）
 python3 -m scoreline scan --format sarif path/      # SARIF 2.1.0，GitHub code scanning 直接吃
 python3 -m scoreline scan --write-baseline base.json path/   # 冻结存量

@@ -136,3 +136,43 @@ def test_version_flag_matches_package_version():
     r = run_cli("--version")
     assert r.returncode == 0, (r.stdout, r.stderr)
     assert r.stdout.strip() == f"scoreline {__version__}"
+
+
+# ---------------------------------------------------------- 空语料（2026-12-05）
+# 判据：目录指错 / 只含非 .py 时，不能打印 NO_FINDINGS 然后 exit 0——
+# 本工具存在的理由就是抓「看起来干净其实是没测」。空语料按自身语义是 INCOMPLETE。
+
+def test_scan_empty_dir_is_incomplete_not_clean(tmp_path):
+    r = run_cli("scan", str(tmp_path))
+    assert r.returncode == 3, (r.stdout, r.stderr)
+    assert "EMPTY_CORPUS" in r.stderr, r.stderr
+
+
+def test_scan_dir_without_python_files_is_incomplete(tmp_path):
+    (tmp_path / "notes.txt").write_text("not python\n", encoding="utf-8")
+    r = run_cli("scan", str(tmp_path))
+    assert r.returncode == 3, (r.stdout, r.stderr)
+    assert "EMPTY_CORPUS" in r.stderr, r.stderr
+
+
+def test_scan_allow_empty_says_nothing_to_audit(tmp_path):
+    r = run_cli("scan", "--allow-empty", str(tmp_path))
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert "NO_FINDINGS (0 file(s) parsed)" in r.stdout
+
+
+def test_scan_empty_guard_does_not_mask_a_real_finding(tmp_path):
+    (tmp_path / "bad.py").write_text(textwrap.dedent('''
+        def run_one(idx):
+            try:
+                return R(task_id=idx, reward=float(x))
+            except Exception as e:
+                return R(task_id=idx, reward=0.0, info={"error": str(e)})
+
+        def bad(results):
+            rewards = [r.reward for r in results]
+            return sum(rewards) / len(rewards)
+    '''), encoding="utf-8")
+    r = run_cli("scan", str(tmp_path))
+    assert r.returncode == 1, (r.stdout, r.stderr)
+    assert "ERROR_FOLDED_INTO_SCORE" in r.stdout

@@ -229,7 +229,8 @@ def _entry(finding: Finding, fp: str) -> dict:
 
 
 def cmd_scan(paths: List[str], fmt: str = "text",
-             baseline: str = None, write_to: str = None) -> int:
+             baseline: str = None, write_to: str = None,
+             allow_empty: bool = False) -> int:
     if baseline and write_to:
         print("USAGE: --baseline 与 --write-baseline 不能同时用", file=sys.stderr)
         return EXIT_USAGE
@@ -329,6 +330,15 @@ def cmd_scan(paths: List[str], fmt: str = "text",
             print(f"\nINCOMPLETE: {len(unparsed)} of {len(targets)} file(s) could not be parsed "
                   f"and were NOT analyzed -> results are partial")
 
+    # 空语料 ≠ 干净：目录指错、只含非 .py、被 .gitignore 式过滤掏空时，
+    # 「NO_FINDINGS (0 file(s) parsed)」会让 CI 变绿，而本工具存在的理由正是
+    # 抓「看起来干净其实是没测」。按自身语义，没分析的语料是 INCOMPLETE。
+    if not parsed and not unparsed and not allow_empty:
+        print(f"EMPTY_CORPUS: {len(targets)} 个目标里没有任何可分析的 Python 文件 -> "
+              f"拒绝把空语料判成干净（确实没有可审的东西时加 --allow-empty）",
+              file=sys.stderr)
+        return EXIT_INCOMPLETE
+
     if unparsed:
         return EXIT_INCOMPLETE
     return EXIT_FINDINGS if paired else EXIT_CLEAN
@@ -412,6 +422,8 @@ def main(argv=None) -> int:
                         help="已知发现的指纹清单；命中的不再报，只计数")
     p_scan.add_argument("--write-baseline", default=None, metavar="PATH",
                         help="把当前发现写成 baseline（存量冻结用）")
+    p_scan.add_argument("--allow-empty", action="store_true",
+                        help="空语料也判干净（默认判 INCOMPLETE，防止「目录指错 → CI 变绿」）")
 
     sub.add_parser("selftest", help="每条规则坏例必报 + 好例不报")
     sub.add_parser("prove-red", help="变异测试：断言必须会红")
@@ -419,7 +431,8 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     if args.cmd == "scan":
         fmt = "json" if args.json else args.format
-        return cmd_scan(args.paths, fmt, args.baseline, args.write_baseline)
+        return cmd_scan(args.paths, fmt, args.baseline, args.write_baseline,
+                        args.allow_empty)
     if args.cmd == "selftest":
         return cmd_selftest()
     if args.cmd == "prove-red":
